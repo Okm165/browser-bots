@@ -1,0 +1,7 @@
+# Host specialization (ignored by git) and runtime output
+/config/host.env
+/.state/
+/.render/
+/.worktrees/
+__pycache__/
+*.pyc

@@ -1,0 +1,68 @@
+// OpenCode V2 project template for slot 0 (CDP 9220, local LLM NodePort 30080).
+// `./bb worktrees` copies this file into .worktrees/qa-<slot>/opencode.jsonc,
+// substituting the loopback CDP and LLM ports for that slot.
+// Skills are auto-discovered from .opencode/skills/<id>/SKILL.md; no skills array.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "local-rocm/qwen4-35b-a3b",
+  "default_agent": "web3-visual-qa",
+  "providers": {
+    "local-rocm": {
+      "name": "Local 4x7900XTX ROCm llama.cpp",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:30080/v1"
+      },
+      "compatibility": {
+        "reasoningField": "reasoning_content"
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          "name": "Qwen4-35B-A3B (UD-Q8_K_XL Vision)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "high", "xhigh"]
+            }
+          },
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "playwright": {
+        "type": "local",
+        "codemode": false,
+        "command": [
+          "npx",
+          "-y",
+          "@playwright/mcp@latest",
+          "--cdp-endpoint",
+          "http://127.0.0.1:9220",
+          "--caps",
+          "vision,testing,network,devtools"
+        ]
+      },
+      "chrome-devtools": {
+        "type": "local",
+        "codemode": false,
+        "command": [
+          "npx",
+          "-y",
+          "chrome-devtools-mcp@latest",
+          "--browserUrl",
+          "http://127.0.0.1:9220",
+          "--no-usage-statistics"
+        ]
+      }
+    }
+  }
+}
