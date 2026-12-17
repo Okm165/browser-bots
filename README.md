@@ -1,164 +1,222 @@
-# Browser Bots — Local Visual Frontend & Web3 QA Harness
+# Browser Bots — Live Visual Frontend & Web3 QA Harness
 
-Minimal single-node Kubernetes harness for local visual frontend and Web3 dApp
-QA: **one** llama.cpp server (Qwen4-35B-A3B with vision) tensor-split across
-**all available GPUs**, **one Chromium bot per LLM slot** (4 by default), and
-**one OpenCode V2 worktree per bot**.
-
-```text
-                 single-node k3s (host)
-  ┌──────────────────────────────────────────────────────────────────┐
-  │  llm-inference namespace                                         │
-  │  Deployment/llamacpp-qwen4  ── NodePort 30080 ──► 127.0.0.1:30080 │
-  │    all GPUs (equal tensor split), 4 slots × 128K, q8_0 KV        │
-  │    PLE table in host RAM (locked), no speculative decoding       │
-  │                                                                  │
-  │  qa-browsers namespace                                           │
-  │  StatefulSet/chromium (replicas = BOTS = 4)                      │
-  │    chromium-0..3 : Chromium + Selkies live GUI, CDP on loopback  │
-  │    NetworkPolicy: deny-all ingress, DNS + public egress only     │
-  └───────────────▲──────────────────────────────▲──────────────────┘
-                  │ kubectl port-forward         │
-        host loopback: CDP 9220..9223   GUI https 3010..3013
-                  │                              │
-        .worktrees/qa-0..3  (OpenCode V2 agents + Playwright MCP)
-```
+Minimal single-node Kubernetes harness for live browser QA: **one** llama.cpp
+server (Qwen4-35B-A3B vision, all GPUs, 4 slots x 128K), **four** isolated
+Chromium + Selkies GUI pods, and **one generated OpenCode V2 project per slot**.
+Browser data stays inside the pods; host slot dirs hold only generated OpenCode
+config, agents and skills (no git worktrees). `bin/bb.py` is the CLI entrypoint.
 
 ## Requirements
 
-- Single-node Kubernetes/k3s with a NetworkPolicy-enforcing CNI (k3s kube-router, Calico, or Cilium).
-- AMD GPUs exposed as `amd.com/gpu` (or raw `/dev/kfd` + `/dev/dri` with a customized pod spec).
-- Python 3.10+ with PyYAML; `kubectl`; `hf` (or `huggingface-cli`) for model download; optional Node 22+ for CDP probes and OpenCode V2 + `npx` for agents/MCP.
-- Disk for the configured model (~62 GB for the default `UD-Q8_K_XL` + `mmproj-BF16.gguf`) and roughly 24 GiB free VRAM per GPU across all cards.
+- Single-node k8s/k3s with NetworkPolicy enforcement (k3s kube-router, Calico,
+  or Cilium).
+- AMD GPUs exposed as `amd.com/gpu` (4 default), ~24 GiB VRAM per GPU.
+- Python 3.10+ with PyYAML (`python3 -m pip install -r requirements.txt`),
+  `kubectl`, `hf` (or `huggingface-cli`), Node 22+ with `npx`, and OpenCode V2
+  (verified v2.4.1) on `PATH`.
+- ~62 GB disk for the default `UD-Q8_K_XL` model plus `mmproj-BF16.gguf`.
 
 ## Quickstart
 
+Fresh clone, from the repository root — one command:
+
 ```bash
-./bb init-host                 # detects GPU_COUNT + node IP -> gitignored config/host.env
-./bb config                    # effective config + derived devices/slots/ports + sources
-./bb preflight                 # environment gate (fails if GPUs mismatch or model missing)
-./bb models download           # configured quant + mmproj into HOST_DATA_ROOT/.models (~62 GB)
-./bb render                    # validate guardrails + write .render/manifests.yaml
-./bb deploy                    # apply manifests + wait for rollouts
-./bb fleet up                  # loopback port-forwards: CDP 9220..9223, GUI 3010..3013
-./bb worktrees                 # .worktrees/qa-0..3 with slot opencode.jsonc + agents + skill
+./bin/bb.py up --download-models
 ```
 
-Live GUI takeover for each slot: `https://127.0.0.1:3010` through `https://127.0.0.1:3013`.
-OpenCode worktrees are under `.worktrees/qa-0` .. `.worktrees/qa-3`; validate
-project config and agents from a worktree with a private server:
+It auto-detects host values (`config/host.env`) if missing, verifies/downloads
+the quant + vision projector (~62 GB, skipped when complete), runs preflight,
+deploys and waits for rollouts, brings up the CDP/GUI fleet, generates
+`.state/slots/qa-0..3`, and prints the live desktop URLs + OpenCode command.
+Later starts/repairs are just `./bin/bb.py up` (idempotent).
+
+Individual commands remain available when needed: `./bin/bb.py init-host`,
+`./bin/bb.py models download`, `./bin/bb.py config` (effective config +
+derivations), `./bin/bb.py preflight`, `./bin/bb.py render`,
+`./bin/bb.py deploy`, `./bin/bb.py fleet up`, `./bin/bb.py slots`,
+`./bin/bb.py status`. `config` and `slots` work offline before `init-host`
+using `host.env.example` (with a warning).
+
+Open a live desktop in your browser (HTTPS, self-signed cert — accept warning):
+
+| Slot | OpenCode project dir | Live GUI | CDP (MCP) |
+|---|---|---|---|
+| 0 | `.state/slots/qa-0` | `https://127.0.0.1:3010` | `http://127.0.0.1:9220` |
+| 1 | `.state/slots/qa-1` | `https://127.0.0.1:3011` | `http://127.0.0.1:9221` |
+| 2 | `.state/slots/qa-2` | `https://127.0.0.1:3012` | `http://127.0.0.1:9222` |
+| 3 | `.state/slots/qa-3` | `https://127.0.0.1:3013` | `http://127.0.0.1:9223` |
+
+All slots use the local LLM at `http://127.0.0.1:30080/v1` (alias
+`qwen4-35b-a3b`). `./bin/bb.py fleet status` should report `4/4 slots healthy`.
+
+## Use with OpenCode
+
+Configuration is project-local in `.state/slots/qa-<slot>`; a fresh OpenCode
+install needs no global auth/model config. Always `cd` into a slot dir first
+(the repo root has no OpenCode config):
 
 ```bash
-cd .worktrees/qa-0
+cd .state/slots/qa-0
+opencode --standalone
+```
+
+- Default primary agent: `web3-visual-qa`; subagent: read-only `perf-debugger`;
+  skill: auto-discovered `web3-wallet-mv3`.
+- `--standalone` uses a private server and avoids stale shared service state.
+  First run fetches pinned MCP packages via `npx` (`@playwright/mcp@0.0.87`,
+  `chrome-devtools-mcp@1.16.0`), so Node/npx and host network are required.
+- Validate project discovery from the slot dir:
+
+```bash
 opencode --standalone debug config
 opencode --standalone debug agents
 ```
 
-## Configuration
-
-The public repo ships one generic config (`config/defaults.env`) plus a
-documented host template (`config/host.env.example`). Machine-specific
-specializations are **gitignored**: `config/host.env` (any generic override plus
-host-only `GPU_COUNT`, `HOST_DATA_ROOT`, `HOST_LAN_IP`, optional
-`LOCAL_APP_PORTS`) and `.state/tuned.env` (auto-tune winner). See
-[`config/README.md`](config/README.md) for every key, derivation formulas,
-precedence and porting examples (for example a 2-GPU / 2-bot host with 64K
-slots and different ports).
-
-Everything else is derived: `GPU_COUNT` drives `--device`, `--tensor-split`,
-`--mmproj-device` and `amd.com/gpu`; `BOTS` drives Chromium replicas, llama
-`--parallel`, `--ctx-size = BOTS × SLOT_CTX`, slot ports, and worktrees.
-
-## Slots and ports (defaults)
-
-| Slot | Chromium pod | Host CDP (Playwright MCP) | Live GUI (Selkies) | Worktree | LLM endpoint |
-|---|---|---|---|---|---|
-| 0 | `chromium-0` | `http://127.0.0.1:9220` | `https://127.0.0.1:3010` | `.worktrees/qa-0` | `http://127.0.0.1:30080/v1` |
-| 1 | `chromium-1` | `http://127.0.0.1:9221` | `https://127.0.0.1:3011` | `.worktrees/qa-1` | `http://127.0.0.1:30080/v1` |
-| 2 | `chromium-2` | `http://127.0.0.1:9222` | `https://127.0.0.1:3012` | `.worktrees/qa-2` | `http://127.0.0.1:30080/v1` |
-| 3 | `chromium-3` | `http://127.0.0.1:9223` | `https://127.0.0.1:3013` | `.worktrees/qa-3` | `http://127.0.0.1:30080/v1` |
-
-## OpenCode agents, skill and prompting
-
-- `agent/AGENTS.md` — concise shared contract copied to each worktree root:
-  tool routing (`playwright_*` for DOM/interaction, `chrome-devtools_*` only via
-  `perf-debugger`), evidence rules, at most 4 screenshots, testnet-only chain
-  guardrail, human-takeover protocol, loop discipline.
-- `.opencode/agents/web3-visual-qa.md` — primary agent (`steps: 50`, model
-  variant `#low`, denies `edit`/`shell`/`chrome-devtools_*`, allows only the
-  `perf-debugger` subagent) with a structured operating loop, visual QA
-  checklist, delegation brief template and report schema.
-- `.opencode/agents/perf-debugger.md` — read-only subagent (`steps: 25`, model
-  variant `#low`, `chrome-devtools_*` + `read` only) for traces, Core Web
-  Vitals, heap and CDP network diagnosis on the same Chromium.
-- `.opencode/skills/web3-wallet-mv3/SKILL.md` — auto-discovered wallet playbook
-  (popup discovery via `browser_tabs`, direct extension pages, unlock,
-  chain/network/EVM-vs-Solana checks, approval checklist, MetaMask re-lock
-  recovery, failure table, reset via `./bb fleet reset <slot>`).
-
-Escalate reasoning depth for deep investigations with the model variant
-override `local-rocm/qwen4-35b-a3b#high` (never `medium`; the Qwen4 template
-rejects it). Headless runs:
+- Watch the matching live desktop URL while the agent works; Chromium updates
+  in real time as tools run.
+- Headless JSON stream:
 
 ```bash
-opencode run --format json --agent web3-visual-qa "Smoke test: open data:text/html,<title>ok</title> and report the title"
+cd .state/slots/qa-0
+opencode --standalone run --agent web3-visual-qa --auto --format json \
+  'Orient on the live browser first. Open https://example.com, verify title/H1, check console and network errors, take one screenshot, and report Verdict and Evidence. Call playwright_browser_* tools directly.' \
+  | tee /tmp/qa-run.jsonl
 ```
 
-## Tests and auto-tune
+- Deep investigations: add `--model local-rocm/qwen4-35b-a3b#high` (valid
+  efforts: `low`, `high`, `xhigh`; `medium` is rejected).
+- From scripts/Python set both `cwd` and `PWD` to the slot dir. Do not pass
+  `--worktree`; slots are runtime dirs, not worktrees.
 
-```bash
-./bb test static                          # offline: unit tests + static checks + tune check/dry-run
-./bb preflight                            # environment gate (--strict fails on WARN)
-./bb test live                            # live LLM, browsers, isolation, fleet, OpenCode suites
-./bb test live --suite llm                # one suite: llm|browsers|isolation|fleet|opencode
-./bb test live --deep                     # optional long-context / MCP / headless OpenCode checks
-./bb tune check && ./bb tune dry-run      # offline auto-tune validation and candidate plan
-./bb tune run                             # live coordinate-descent tuning -> .state/tuned.env + reports
-./bb tune restore                         # remove tuned env, re-apply and verify baseline
+## Live workflow
+
+1. `./bin/bb.py fleet up && ./bin/bb.py fleet status && ./bin/bb.py slots`.
+2. Open `https://127.0.0.1:301<slot>` in one window.
+3. Run OpenCode from that slot dir and watch terminal tool calls + desktop.
+4. The agent starts with live tab/snapshot orientation, acts from fresh
+   DOM/console/network evidence, and calls `playwright_browser_*` directly
+   (or `chrome-devtools_*` through `perf-debugger`).
+5. CAPTCHA/security/OAuth/hardware-wallet blockers produce
+   `HUMAN_TAKEOVER_REQUIRED | Live Browser: https://127.0.0.1:301<slot> | Reason: ...`
+   for you to take over in the GUI.
+6. Reset a disposable browser pod (discards pod-local profile/cache/downloads):
+   `./bin/bb.py fleet reset <slot>`.
+
+Agent screenshots/scratch belong under the ignored slot runtime dir; browser
+data stays in the pod. Optional wallet extensions/golden profile are
+operator-supplied read-only inputs (`./bin/bb.py extensions verify`); web QA works
+without them.
+
+## Example prompts
+
+**1. Wikipedia visual QA**
+
+```text
+Orient on the live browser first: call playwright_browser_tabs (action list) and snapshot the active page. Run a concise QA pass on https://en.wikipedia.org/wiki/Web3: verify title and H1, check console and network errors, test the search box with "Web3" then Escape, check overflow at 1440x900 and 390x844 with one screenshot each, restore 1440x900, and report Verdict, Evidence, Console/Network Errors, Visual Defects, Setup/Tooling Problems. Call playwright_browser_* tools directly.
 ```
 
-Auto-tune changes only four guardrailed tunables (`THREADS`, `THREADS_HTTP`,
-`CACHE_RAM_MB`, `REASONING_BUDGET`); everything else is pinned and validated by
-`lib/guardrails.py`. Results live in gitignored `.state/tuned.env` and
-`.state/tune/{runs.jsonl,latest.json,report.md}`.
+**2. Multi-step exploration**
+
+```text
+Orient on the live browser first. Run a multi-step exploration: (1) navigate to https://en.wikipedia.org/wiki/Web3; (2) use the search box to search for "Ethereum" and open the Ethereum article from the suggestions; (3) verify title and H1; (4) click a "History" link in the Contents sidebar and verify the URL hash/section; (5) return to the top; (6) check console and network errors; (7) report Verdict, Steps, Evidence, Errors, Blockers. Call playwright_browser_* tools directly.
+```
+
+**3. Skill + live browser awareness**
+
+```text
+Use the skill tool with id web3-wallet-mv3. Then orient on the live browser: call playwright_browser_tabs with action list and report the current tab count/URL/title plus the skill's 5-item approval checklist. Do not navigate or sign anything.
+```
+
+**4. Performance diagnosis (read-only subagent)**
+
+```text
+Use the perf-debugger subagent on the active page: capture a performance trace and Core Web Vitals/network diagnostics, then report Metrics, Findings, Root Cause, Recommendations. Do not edit files.
+```
+
+**5. Local app QA template**
+
+```text
+Orient on the live browser first. QA http://HOST_LAN_IP:PORT/ at 1440x900 and 390x844: verify load/heading, exercise the primary interaction, check console and network errors, capture desktop/mobile screenshots, and report Verdict, Steps, Evidence, Console/Network Errors, Visual Defects, Setup/Tooling Problems.
+```
+
+Set `LOCAL_APP_PORTS=3000,5173,8545` in `config/host.env` and redeploy for
+local dev ports; otherwise public URLs only.
+
+## Configuration and scope
+
+Two strict `KEY=VALUE` layers (`lib/config.py`, no shell evaluation):
+`config/defaults.env` < gitignored `config/host.env`. Run `./bin/bb.py config` to
+print effective values/derivations/sources. See
+[`config/README.md`](config/README.md) for every key, host-only keys
+(`GPU_COUNT`, `HOST_DATA_ROOT`, `HOST_LAN_IP`, optional `LOCAL_APP_PORTS`),
+derivation formulas and porting examples.
+
+`GPU_COUNT` derives all-GPU `--device`, equal `--tensor-split`, last-GPU
+`--mmproj-device`, and `amd.com/gpu`; `BOTS` derives Chromium replicas, llama
+`--parallel`, `--ctx-size = BOTS * SLOT_CTX`, slot ports and slot dirs. Edit
+`agent/` templates then run `./bin/bb.py slots` to regenerate projects.
+
+Essential guardrails: single llama.cpp Deployment, all GPUs, 4 slots x 128K,
+q8_0 KV, `--load-mode mmap+mlock --lazy-mode mlock` + `IPC_LOCK` (no
+speculative/MTP or unified KV). LLM requests `8 CPU / 40 GiB / 1 GiB ephemeral`
++ all GPUs, limits `24 CPU / 80 GiB / 4 GiB ephemeral`, `/dev/shm` 2 GiB.
+Chromium pods: requests `500m / 1 GiB / 1 GiB ephemeral`, limits `2 CPU / 2 GiB
+/ 4 GiB ephemeral`; `/config` 2 GiB `emptyDir` (profile/cache/downloads/logs,
+`TMPDIR=/config/tmp`), `/dev/shm` 512 MiB memory-backed; `seed-profile` init
+bounded `50m/64Mi` -> `250m/256Mi`; reset discards pod data. NetworkPolicy
+denies ingress and allows DNS + public TCP 80/443/8545/8546 (plus optional
+`LOCAL_APP_PORTS` to `HOST_LAN_IP/32`) while blocking LLM NodePort, metadata and
+private LAN. CDP binds loopback only; container caps dropped to `ALL` plus
+minimal required caps, `RuntimeDefault` seccomp, no SA token. QA agents deny
+`edit`/`shell`; wallet skill is testnet-only; extensions are operator-supplied
+and SHA-256-verified (`./bin/bb.py extensions verify`), never auto-downloaded.
+Never commit `config/host.env`, `.state/`, `.render/`, `.playwright-mcp/`,
+browser data, screenshots, logs, or secrets.
 
 ## Operations
 
 ```bash
-./bb status                    # stack resources + fleet status
-./bb extensions verify         # verify operator-supplied extensions + lock file
-./bb fleet status
-./bb fleet reset 3             # delete/recreate chromium-3, wait Ready + CDP reconnect
-./bb fleet down                # stop supervisors, no orphan port-forwards
-./bb gpu-clock status          # DPM level + sclk per card (root required for high/auto)
-./bb delete                    # delete only this stack and its namespaces
+./bin/bb.py up                     # start/repair stack (idempotent)
+./bin/bb.py status                 # stack resources + fleet status
+./bin/bb.py slots                  # regenerate .state/slots/qa-<slot> projects
+./bin/bb.py fleet status           # slots/CDP/GUI reachability
+./bin/bb.py fleet reset 3          # delete/recreate chromium-3, wait Ready + CDP reconnect
+./bin/bb.py fleet down             # stop supervisors, no orphan port-forwards
+./bin/bb.py extensions verify      # verify operator-supplied extensions + lock file
+./bin/bb.py delete                 # delete only this stack and its namespaces
 ```
 
-Host data (`HOST_DATA_ROOT/.models`, `.extensions`, `.browser-golden-profile`)
-lives outside the repository. Extensions are operator-supplied, version-pinned
-and SHA-256-verified via `${EXT_ROOT}/extensions.lock.json`; the golden profile
-must contain only a disposable testnet wallet vault.
+Manual port-forward fallback for one slot:
+
+```bash
+kubectl port-forward -n qa-browsers --address 127.0.0.1 pod/chromium-2 9222:9222 3012:3001
+```
+
+## Tests
+
+```bash
+./bin/bb.py test static                       # offline unit + static checks
+./bin/bb.py preflight                         # environment gate (--strict fails on WARN)
+./bin/bb.py test live                         # LLM, browsers, isolation, fleet, OpenCode suites
+./bin/bb.py test live --suite opencode        # one suite: llm|browsers|isolation|fleet|opencode
+./bin/bb.py test live --deep --allow-reset    # deep long-context/MCP/OpenCode + slot-3 reset
+```
+
+Expected SKIPs are missing operator inputs (extensions/lock/golden profile),
+optional tools, or not passing `--allow-reset`/`--deep`. `--strict` turns SKIP
+into FAIL.
 
 ## Troubleshooting
 
-| Symptom | Likely cause | Action |
-|---|---|---|
-| `missing config/host.env` | fresh clone | `./bb init-host` |
-| Preflight GPU count mismatch | host has more/fewer GPUs than `GPU_COUNT` | `./bb init-host --force` |
-| Model files missing/small | weights not downloaded | `./bb models download` |
-| `VmLck: 0 kB` in llama pod | `IPC_LOCK` capability denied | keep `IPC_LOCK` + `--lazy-mode mlock`; documented fallback `--lazy-mode on` |
-| HTTP 400 from chat | `reasoning_effort: "medium"` | use `low`, `high`, `xhigh`, or `off` |
-| Browser pod CrashLoop | `runAsNonRoot: true` or missing s6 capabilities | keep baseline securityContext |
-| Playwright MCP cannot connect | port-forward missing or wrong slot | `./bb fleet status`, `./bb fleet up` |
-| Extension missing | extensions/lock not supplied or wrong image | `./bb extensions verify`; use the bundled unbranded Chromium image |
-| Isolation test fails | CNI does not enforce NetworkPolicy | fix CNI before running QA |
-| `opencode debug agents` misses custom agents | shared service has stale project state | use `opencode --standalone debug agents`; `opencode reload` |
-| Noisy auto-tune or low clocks | host busy or DPM not `high` | run idle; `./bb gpu-clock status`; `sudo ./bb gpu-clock high` |
-| NodePort busy | another stack uses `NODE_PORT` | free it or override `NODE_PORT` in `config/host.env` |
-
-## Non-goals
-
-Multiple LLM pods or overlays, second NodePorts, more bots than LLM slots,
-speculative decoding / MTP, a GUI-grounding sidecar, router/WebUI, or modifying
-external host manifests. See `docs/plan.md`, `docs/guidelines.md` and
-`docs/tests-autotune.md` for the full contract.
+| Symptom | Cause / fix |
+|---|---|
+| `missing config/host.env` | `./bin/bb.py init-host` (or just run `./bin/bb.py up`) |
+| `init-host` cannot detect GPU/IP | pass `--gpu-count N --host-lan-ip A.B.C.D --data-root /abs/path` |
+| Preflight GPU mismatch | `./bin/bb.py init-host --force` after checking host GPUs |
+| `VmLck: 0 kB` | keep `IPC_LOCK` and `--load-mode mmap+mlock --lazy-mode mlock` |
+| `Agent not found` in scripts | set both `cwd` and `PWD` to `.state/slots/qa-N` |
+| Playwright MCP cannot connect | `./bin/bb.py fleet status`; `./bin/bb.py fleet up` |
+| Chromium ready but CDP absent | extension dirs need `manifest.json`; `./bin/bb.py extensions verify` |
+| HTTP 400 from chat | never use `reasoning_effort: medium`; use `low`/`high`/`xhigh`/`off` |
+| Isolation test fails | CNI must enforce NetworkPolicy; fix before QA |
+| MCP packages missing on fresh machine | ensure Node/npx and host network; packages fetch pinned on first run |

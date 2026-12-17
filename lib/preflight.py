@@ -18,7 +18,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from lib import extid, gpuclock
+from lib import extid
+from lib.config import model_requirements
 
 
 class Reporter:
@@ -167,7 +168,7 @@ def run(cfg: Any, strict: bool = False) -> int:
                 "FAIL",
                 "gpus",
                 f"allocatable amd.com/gpu={alloc_gpus} != GPU_COUNT={cfg.GPU_COUNT}; "
-                "run ./bb init-host --force (all available GPUs must be used)",
+                "run ./bin/bb.py init-host --force (all available GPUs must be used)",
             )
     else:
         if Path("/dev/kfd").exists() and list(Path("/dev/dri").glob("renderD*")):
@@ -294,23 +295,19 @@ def run(cfg: Any, strict: bool = False) -> int:
     # 8. Model files.
     problems: list[str] = []
     sizes: list[str] = []
-    checks = [
-        (cfg.MODEL_SHARD1_HOST_PATH, 40_000_000_000, "shard1"),
-        (cfg.MMPROJ_HOST_PATH, 900_000_000, "mmproj"),
-    ]
-    if cfg.MODEL_SHARD2_HOST_PATH:
-        checks.insert(1, (cfg.MODEL_SHARD2_HOST_PATH, 21_000_000_000, "shard2"))
-    for path_str, min_size, label in checks:
-        p = Path(path_str)
+    for req in model_requirements(cfg):
+        p = Path(req["path"])
         if not p.exists():
-            problems.append(f"{label} missing: {p}")
+            problems.append(f"{req['label']} missing: {p}")
         else:
             size = p.stat().st_size
-            sizes.append(f"{label}={size / 1e9:.2f}GB")
-            if size < min_size:
-                problems.append(f"{label} too small ({size} < {min_size}): {p}")
+            sizes.append(f"{req['label']}={size / 1e9:.2f}GB")
+            if size < req["min_bytes"]:
+                problems.append(
+                    f"{req['label']} too small ({size} < {req['min_bytes']}): {p}"
+                )
     if problems:
-        rep.add("FAIL", "model", "; ".join(problems) + " — run ./bb models download")
+        rep.add("FAIL", "model", "; ".join(problems) + " — run ./bin/bb.py models download")
     else:
         rep.add("PASS", "model", f"{', '.join(sizes)} under {cfg.HOST_MODEL_DIR}")
 
@@ -382,11 +379,11 @@ def run(cfg: Any, strict: bool = False) -> int:
     rep.add(
         "PASS" if hf_tool else "WARN",
         "tool-hf",
-        hf_tool or "neither hf nor huggingface-cli found (needed for ./bb models download)",
+        hf_tool or "neither hf nor huggingface-cli found (needed for ./bin/bb.py models download)",
     )
     node_bin = shutil.which("node")
     node_ok = False
-    node_detail = "node not found (CDP probe tests will SKIP)"
+    node_detail = "node not found (deep MCP tests will SKIP)"
     if node_bin:
         try:
             ver = subprocess.run(
@@ -394,10 +391,16 @@ def run(cfg: Any, strict: bool = False) -> int:
             ).stdout.strip()
             major = int(ver.lstrip("v").split(".")[0]) if ver.startswith("v") else 0
             node_ok = major >= 22
-            node_detail = f"{node_bin} {ver}" + ("" if node_ok else " (<22, optional probe needs >=22)")
+            node_detail = f"{node_bin} {ver}" + ("" if node_ok else " (<22, MCP tests need >=22)")
         except (OSError, ValueError, subprocess.TimeoutExpired):
             node_detail = f"{node_bin} (version unreadable)"
     rep.add("PASS" if node_ok else "WARN", "tool-node", node_detail)
+    npx_bin = shutil.which("npx")
+    rep.add(
+        "PASS" if npx_bin else "WARN",
+        "tool-npx",
+        npx_bin or "npx not found (Playwright/DevTools MCP will fail; install Node with npm/npx)",
+    )
     opencode_bin = shutil.which("opencode")
     if opencode_bin:
         try:
@@ -409,25 +412,6 @@ def run(cfg: Any, strict: bool = False) -> int:
         rep.add("PASS", "tool-opencode", f"{opencode_bin} {ver}")
     else:
         rep.add("WARN", "tool-opencode", "opencode not found (OpenCode suite will SKIP)")
-
-    # 13. GPU clocks (never fail).
-    cards = gpuclock.read_all()
-    if not cards:
-        rep.add("WARN", "gpu-clocks", "no AMD GPU sysfs entries found")
-    else:
-        not_high = [str(c["card"]) for c in cards if c["dpm_level"] != "high"]
-        detail = "; ".join(
-            f"{c['card']} dpm={c['dpm_level']} sclk={c['active_sclk_mhz']}/{c['max_sclk_mhz']}MHz"
-            for c in cards
-        )
-        if not_high:
-            rep.add(
-                "WARN",
-                "gpu-clocks",
-                f"DPM != high on {', '.join(not_high)} ({detail}); consider sudo ./bb gpu-clock high",
-            )
-        else:
-            rep.add("PASS", "gpu-clocks", detail)
 
     print(rep.summary())
     return rep.code()

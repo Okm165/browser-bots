@@ -14,14 +14,12 @@ import yaml
 
 from lib.guardrails import build_args, validate_args
 
+# Keep the browser capable: devtools allowed, telemetry/background mode off;
+# all other Chromium features (extensions dev mode, passwords, autofill,
+# notifications) remain at normal user-controlled defaults.
 POLICIES = {
     "DeveloperToolsAvailability": 1,
-    "ExtensionDeveloperModeSettings": 0,
-    "PasswordManagerEnabled": False,
-    "AutofillAddressEnabled": False,
-    "AutofillCreditCardEnabled": False,
     "MetricsReportingEnabled": False,
-    "DefaultNotificationsSetting": 2,
     "BackgroundModeEnabled": False,
 }
 
@@ -64,11 +62,13 @@ def _llm_deployment(cfg: Any) -> dict[str, Any]:
                                 "requests": {
                                     "cpu": "8",
                                     "memory": "40Gi",
+                                    "ephemeral-storage": "1Gi",
                                     "amd.com/gpu": cfg.GPU_RESOURCE,
                                 },
                                 "limits": {
                                     "cpu": "24",
                                     "memory": "80Gi",
+                                    "ephemeral-storage": "4Gi",
                                     "amd.com/gpu": cfg.GPU_RESOURCE,
                                 },
                             },
@@ -177,10 +177,10 @@ def _chromium_headless_service(cfg: Any) -> dict[str, Any]:
 def _chromium_statefulset(cfg: Any) -> dict[str, Any]:
     chrome_cli = (
         "--remote-debugging-port=9222 --remote-allow-origins=* "
+        "--user-data-dir=/config/chromium-cdp "
         "--no-first-run --no-default-browser-check --disable-background-networking "
         "--disable-sync "
-        f"--window-size={cfg.WINDOW_SIZE} "
-        f"--load-extension={cfg.EXTENSION_FLAGS} about:blank"
+        f"--window-size={cfg.WINDOW_SIZE} about:blank"
     )
     env = [
         {"name": "PUID", "value": "1000"},
@@ -193,12 +193,38 @@ def _chromium_statefulset(cfg: Any) -> dict[str, Any]:
         {"name": "SELKIES_MANUAL_WIDTH", "value": str(cfg.BROWSER_WIDTH)},
         {"name": "SELKIES_MANUAL_HEIGHT", "value": str(cfg.BROWSER_HEIGHT)},
         {"name": "SELKIES_AUDIO_ENABLED", "value": "false|locked"},
+        {"name": "CHROME_EXTENSION_PATHS", "value": cfg.EXTENSION_FLAGS},
         {"name": "CHROME_CLI", "value": chrome_cli},
     ]
+    launcher = r"""#!/bin/sh
+set -f
+sleep 3
+ext=""
+old_ifs=$IFS
+IFS=,
+for p in ${CHROME_EXTENSION_PATHS:-}; do
+  [ -f "$p/manifest.json" ] && ext="${ext:+$ext,}$p"
+done
+IFS=$old_ifs
+extra=""
+[ -n "$ext" ] && extra="--load-extension=$ext"
+rm -f /config/chromium-cdp/SingletonLock /config/chromium-cdp/SingletonSocket /config/chromium-cdp/SingletonCookie
+mkdir -p /config/tmp
+exec env -i HOME=/config LANG=C.UTF-8 TMPDIR=/config/tmp DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/config/.XDG /usr/lib/chromium/chromium --no-sandbox --password-store=basic --start-maximized --test-type --disable-dev-shm-usage --simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT' --ozone-platform=wayland ${extra} ${CHROME_CLI} >/config/chromium.log 2>&1
+"""
     seed_script = (
         'if [ -d /golden-profile ] && [ "$(ls -A /golden-profile 2>/dev/null)" ]; then\n'
         "  cp -a /golden-profile/. /config/\n"
         "fi\n"
+        "if [ -d /config/.config/chromium ]; then\n"
+        "  mkdir -p /config/chromium-cdp\n"
+        "  cp -a /config/.config/chromium/. /config/chromium-cdp/ 2>/dev/null || true\n"
+        "fi\n"
+        "mkdir -p /config/.config/labwc\n"
+        "cat > /config/.config/labwc/autostart <<'BB_LAUNCHER'\n"
+        f"{launcher}"
+        "BB_LAUNCHER\n"
+        "chmod 755 /config/.config/labwc/autostart\n"
         "chown -R 1000:1000 /config\n"
     )
     readiness = (
@@ -238,6 +264,10 @@ def _chromium_statefulset(cfg: Any) -> dict[str, Any]:
                                     "add": ["CHOWN", "DAC_OVERRIDE", "FOWNER"],
                                 },
                             },
+                            "resources": {
+                                "requests": {"cpu": "50m", "memory": "64Mi"},
+                                "limits": {"cpu": "250m", "memory": "256Mi"},
+                            },
                             "volumeMounts": [
                                 {"name": "profile-ephemeral", "mountPath": "/config"},
                                 {
@@ -269,8 +299,23 @@ def _chromium_statefulset(cfg: Any) -> dict[str, Any]:
                                 }
                             ],
                             "resources": {
-                                "requests": {"cpu": "500m", "memory": "1Gi"},
-                                "limits": {"cpu": "2", "memory": "2Gi"},
+                                "requests": {
+                                    "cpu": "500m",
+                                    "memory": "1Gi",
+                                    "ephemeral-storage": "1Gi",
+                                },
+                                "limits": {
+                                    "cpu": "2",
+                                    "memory": "2Gi",
+                                    "ephemeral-storage": "4Gi",
+                                },
+                            },
+                            "startupProbe": {
+                                "exec": {"command": ["sh", "-c", liveness]},
+                                "initialDelaySeconds": 5,
+                                "periodSeconds": 5,
+                                "timeoutSeconds": 3,
+                                "failureThreshold": 36,
                             },
                             "readinessProbe": {
                                 "exec": {"command": ["sh", "-c", readiness]},
@@ -420,9 +465,13 @@ def build(cfg: Any) -> list[dict[str, Any]]:
             "kind": "Namespace",
             "metadata": {
                 "name": cfg.QA_NAMESPACE,
+                # hostPath volumes for operator-supplied extensions and golden
+                # profile are forbidden by PSA baseline; the Chromium pod itself
+                # keeps a hardened securityContext (see StatefulSet below).
                 "labels": {
-                    "pod-security.kubernetes.io/enforce": "baseline",
-                    "pod-security.kubernetes.io/warn": "baseline",
+                    "pod-security.kubernetes.io/enforce": "privileged",
+                    "pod-security.kubernetes.io/warn": "privileged",
+                    "pod-security.kubernetes.io/audit": "privileged",
                 },
             },
         },

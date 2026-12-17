@@ -11,6 +11,9 @@ flow. The slot Chromium runs unpacked, version-pinned MV3 extensions from
 
 ## 1. Discover wallet popups
 
+- Start from the live tab list (`playwright_browser_tabs` with `action: "list"`);
+  a wallet notification/approval tab may already be open from the dApp or a
+  previous step before you click anything.
 - Never click the Chromium toolbar puzzle/pin icon.
 - After clicking "Connect Wallet" / "Sign" in the dApp, list tabs with
   `playwright_browser_tabs` (action `list`) and switch to the new target whose
@@ -23,7 +26,7 @@ flow. The slot Chromium runs unpacked, version-pinned MV3 extensions from
 - To unlock or inspect the wallet directly, open a tab to
   `chrome-extension://<id>/home.html` (or `/popup.html` for simple approvals).
 - Extension IDs are deterministic from the pinned manifest `key`; run
-  `./bb extensions verify` from the repo root or read the lock file to obtain
+  `./bin/bb.py extensions verify` from the repo root or read the lock file to obtain
   the expected ID. Never guess an ID from the store.
 - Unlock with the disposable testnet password from the golden profile only.
   Never print passwords, seed phrases, or private keys.
@@ -66,11 +69,11 @@ pending confirmation queue before clicking Confirm.
 | Wrong EVM vs Solana payload | Stop; report payload mismatch; do not sign |
 | Mainnet network shown | Refuse; switch to testnet or escalate to operator |
 | CAPTCHA / hardware prompt / broken OAuth | Emit `HUMAN_TAKEOVER_REQUIRED` and stop |
-| Wallet state corrupted after a failed flow | Run `./bb fleet reset <slot>` from the repo root |
+| Wallet state corrupted after a failed flow | Run `./bin/bb.py fleet reset <slot>` from the repo root |
 
 ## 7. Post-test hygiene
 
 - Summarize wallet observations as text (origin, chain, spender, amount, tx
   hash/status) and discard stale screenshots.
 - For a clean slate between test cases, reset the slot pod from the repo root
-  with `./bb fleet reset <slot>` (never hand-edit extension IndexedDB state).
+  with `./bin/bb.py fleet reset <slot>` (never hand-edit extension IndexedDB state).

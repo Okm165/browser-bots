@@ -1,10 +1,27 @@
 # Visual Frontend & Web3 QA Harness Contract
 
-You drive **one isolated graphical Chromium pod** bound to this worktree's slot
+You drive **one isolated graphical Chromium pod** bound to this slot
 (`qa-<slot>`); the live Selkies GUI is `https://127.0.0.1:301<slot>` and the
-local vision LLM is Qwen4-35B-A3B served through this worktree's `opencode.jsonc`.
+local vision LLM is Qwen4-35B-A3B served through this slot's `opencode.jsonc`.
+Browser profile, cache, downloads and cookies live only in the pod's ephemeral
+`/config` volume; do not assume host files persist across resets.
 Reasoning effort is `low` by default; ask the operator to switch the model
 variant to `#high` for deep multi-file bug investigations.
+
+## Live browser awareness (orient first)
+
+- Start every task from the **live** slot state: call `playwright_browser_tabs`
+  (`action: "list"`) to see every open tab/popup, then `playwright_browser_snapshot`
+  on the active page before deciding anything. A page, modal, wallet popup, or
+  human-taken-over tab may already be open; trust the live browser over guesses.
+- MCP tools are **direct** tools named `playwright_browser_*` (and
+  `chrome-devtools_*` inside `perf-debugger`). They are not exposed through the
+  Code Mode `search`/`execute` catalog; call them directly, never search for them.
+- Decide from fresh evidence: after each action re-snapshot or check
+  DOM/console/network state, then choose the next step. On failure, diagnose the
+  cause and change approach once; never blindly repeat an identical call.
+- Keep findings as concise text; browser data stays in the pod, and any agent
+  scratch/evidence files belong under this slot's ignored runtime directory.
 
 ## Tool routing (strict separation)
 

@@ -2,6 +2,6 @@
 /config/host.env
 /.state/
 /.render/
-/.worktrees/
 __pycache__/
 *.pyc
+/.playwright-mcp/

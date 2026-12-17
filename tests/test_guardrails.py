@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def _remove_flag(args: list[str], flag: str) -> list[str]:
     out = list(args)
     idx = out.index(flag)
-    if flag in guardrails.TUNABLE_FLAGS or flag in guardrails.PINNED_VALUE_FLAGS:
+    if flag in guardrails.PINNED_VALUE_FLAGS:
         del out[idx:idx + 2]
     else:
         del out[idx]
@@ -35,7 +35,7 @@ def _remove_flag(args: list[str], flag: str) -> list[str]:
 def _set_flag(args: list[str], flag: str, value: str) -> list[str]:
     out = list(args)
     idx = out.index(flag)
-    if flag in guardrails.TUNABLE_FLAGS or flag in guardrails.PINNED_VALUE_FLAGS:
+    if flag in guardrails.PINNED_VALUE_FLAGS:
         out[idx + 1] = value
     else:
         out.insert(idx + 1, value)
@@ -45,9 +45,7 @@ def _set_flag(args: list[str], flag: str, value: str) -> list[str]:
 class ConfigTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.example = load_config(
-            ROOT, host_path=ROOT / "config" / "host.env.example", include_tuned=False
-        )
+        cls.example = load_config(ROOT, host_path=ROOT / "config" / "host.env.example")
 
     # C-01
     def test_c01_defaults_with_example_host_derivation(self) -> None:
@@ -57,13 +55,13 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.GPU_DEVICES, "ROCm0,ROCm1,ROCm2,ROCm3")
         self.assertEqual(cfg.TENSOR_SPLIT, "1,1,1,1")
         self.assertEqual(cfg.MMPROJ_DEVICE, "ROCm3")
-        self.assertEqual(cfg.MODELS_ROOT, "/home/bartosz/workshop/k8s-gpu-cluster/.models")
-        self.assertEqual(cfg.EXT_ROOT, "/home/bartosz/workshop/k8s-gpu-cluster/.extensions")
-        self.assertEqual(cfg.GOLDEN_ROOT, "/home/bartosz/workshop/k8s-gpu-cluster/.browser-golden-profile")
+        self.assertEqual(cfg.MODELS_ROOT, "/var/lib/browser-bots/.models")
+        self.assertEqual(cfg.EXT_ROOT, "/var/lib/browser-bots/.extensions")
+        self.assertEqual(cfg.GOLDEN_ROOT, "/var/lib/browser-bots/.browser-golden-profile")
         self.assertEqual(cfg.LLM_URL, "http://127.0.0.1:30080/v1")
         self.assertEqual(cfg.slots[3]["cdp_port"], 9223)
         self.assertEqual(cfg.slots[3]["gui_port"], 3013)
-        self.assertEqual(cfg.slots[3]["worktree"], ".worktrees/qa-3")
+        self.assertEqual(cfg.slots[3]["slot_dir"], ".state/slots/qa-3")
         self.assertEqual(cfg.EXTENSION_FLAGS, "/extensions/metamask,/extensions/rabby")
         self.assertEqual(cfg.WINDOW_SIZE, "1440,900")
         self.assertEqual(cfg.MODEL_DIR, "Qwen4-35B-A3B-GGUF")
@@ -95,8 +93,8 @@ class ConfigTests(unittest.TestCase):
                          [cfg.CDP_PORT_BASE, cfg.CDP_PORT_BASE + 1])
         self.assertEqual([s["gui_port"] for s in cfg.slots],
                          [cfg.GUI_PORT_BASE, cfg.GUI_PORT_BASE + 1])
-        self.assertEqual([s["worktree"] for s in cfg.slots],
-                         [".worktrees/qa-0", ".worktrees/qa-1"])
+        self.assertEqual([s["slot_dir"] for s in cfg.slots],
+                         [".state/slots/qa-0", ".state/slots/qa-1"])
 
     # C-03
     def test_c03_layer_rules(self) -> None:
@@ -106,10 +104,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.BROWSER_WIDTH, 1280)
         with self.assertRaises(ConfigError):
             make_cfg(ROOT, {"FOO": "1"})
-        with self.assertRaises(ConfigError):
-            make_cfg(ROOT, tuned={"BOTS": "8"})
-        with self.assertRaises(ConfigError):
-            make_cfg(ROOT, {"GPU_COUNT": "2", "BOTS": "2"}, tuned={"UNKNOWN": "1"})
         # Values are literal, never shell-evaluated.
         lit = make_cfg(ROOT, {"LLM_ALIAS": "$(hostname)"})
         self.assertEqual(lit.LLM_ALIAS, "$(hostname)")
@@ -132,9 +126,9 @@ class ConfigTests(unittest.TestCase):
 
     # C-04
     def test_c04_precedence_and_required_host_layer(self) -> None:
-        cfg = make_cfg(ROOT, {"THREADS": "12", "NODE_PORT": "31080"}, tuned={"THREADS": "8"})
-        self.assertEqual(cfg.THREADS, 8)
-        self.assertEqual(cfg.sources["THREADS"], "tuned")
+        cfg = make_cfg(ROOT, {"THREADS": "12", "NODE_PORT": "31080"})
+        self.assertEqual(cfg.THREADS, 12)
+        self.assertEqual(cfg.sources["THREADS"], "host")
         self.assertEqual(cfg.NODE_PORT, 31080)
         self.assertEqual(cfg.sources["NODE_PORT"], "host")
         self.assertEqual(cfg.sources["BOTS"], "defaults")
@@ -149,18 +143,19 @@ class ConfigTests(unittest.TestCase):
             )
             with self.assertRaises(ConfigError) as ctx:
                 load_config(tmp, require_host=True)
-            self.assertIn("./bb init-host", str(ctx.exception))
+            self.assertIn("./bin/bb.py init-host", str(ctx.exception))
             # Offline fallback to example host layer with a note.
             preview = load_config(tmp, require_host=False)
             self.assertTrue(preview.meta["host_fallback"])
             self.assertIn("host.env.example", preview.meta["note"])
-            shutil.copy2(ROOT / "bb", tmp / "bb")
+            (tmp / "bin").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "bin" / "bb.py", tmp / "bin" / "bb.py")
             shutil.copytree(
                 ROOT / "lib", tmp / "lib",
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
             out = subprocess.run(
-                [sys.executable, str(tmp / "bb"), "config"], cwd=str(tmp),
+                [sys.executable, str(tmp / "bin" / "bb.py"), "config"], cwd=str(tmp),
                 capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(out.returncode, 0, out.stderr)
@@ -175,8 +170,8 @@ class ConfigTests(unittest.TestCase):
             {"GPU_COUNT": "0"}, {"GPU_COUNT": "1"}, {"GPU_COUNT": "9"},
             {"GPU_COUNT": "four"},
             {"NODE_PORT": "80"}, {"NODE_PORT": "40000"}, {"NODE_PORT": "abc"},
-            {"THREADS": "32"}, {"CACHE_RAM_MB": "1024"},
-            {"THREADS_HTTP": "6"}, {"REASONING_BUDGET": "16384"},
+            {"THREADS": "abc"}, {"CACHE_RAM_MB": "abc"},
+            {"THREADS_HTTP": "abc"}, {"REASONING_BUDGET": "abc"},
             {"CDP_PORT_BASE": "3010", "GUI_PORT_BASE": "3010"},
             {"GUI_PORT_BASE": "65534"},
             {"BROWSER_WIDTH": "100"}, {"BROWSER_HEIGHT": "9000"},
@@ -212,8 +207,6 @@ class GuardrailTests(unittest.TestCase):
 
     def test_baseline_valid(self) -> None:
         self.assertEqual(guardrails.validate_args(self.args, self.cfg), [])
-        for key, grid in guardrails.TUNABLE_GRID.items():
-            self.assertIn(self.cfg[key], grid)
 
     def test_forbidden_mutations_rejected(self) -> None:
         a = self.args
@@ -240,7 +233,7 @@ class GuardrailTests(unittest.TestCase):
             ),
             "threads 32": _set_flag(a, "--threads", "32"),
             "unknown flag": a + ["--foo", "bar"],
-            "duplicate threads": a + ["--threads", "16"],
+            "duplicate threads": a + ["--threads", "8"],
             "lazy-mode off": _set_flag(a, "--lazy-mode", "off"),
             "presence-penalty 2.0": _set_flag(a, "--presence-penalty", "2.0"),
             "remove model": _remove_flag(a, "--model"),
@@ -252,20 +245,7 @@ class GuardrailTests(unittest.TestCase):
                 problems = guardrails.validate_args(mutated, self.cfg)
                 self.assertTrue(problems, f"mutation {name!r} was not rejected")
 
-    def test_grid_and_generic_variants_valid(self) -> None:
-        for t in guardrails.TUNABLE_GRID["THREADS"]:
-            for h in guardrails.TUNABLE_GRID["THREADS_HTTP"]:
-                for c in guardrails.TUNABLE_GRID["CACHE_RAM_MB"]:
-                    for b in guardrails.TUNABLE_GRID["REASONING_BUDGET"]:
-                        cfg = make_cfg(
-                            ROOT,
-                            {"THREADS": str(t), "THREADS_HTTP": str(h),
-                             "CACHE_RAM_MB": str(c), "REASONING_BUDGET": str(b)},
-                        )
-                        self.assertEqual(
-                            guardrails.validate_args(guardrails.build_args(cfg), cfg), [],
-                            f"grid {t}/{h}/{c}/{b}",
-                        )
+    def test_generic_variants_valid(self) -> None:
         for overrides in (
             {"GPU_COUNT": "2", "BOTS": "2", "SLOT_CTX": "65536"},
             {"BOTS": "1"},

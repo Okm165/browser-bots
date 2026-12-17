@@ -4,11 +4,10 @@ Layers (lowest to highest precedence):
   config/defaults.env   generic, tracked in git
   config/host.env       machine specialization, gitignored (may override any
                         generic key and owns the host-only keys)
-  .state/tuned.env      auto-tune winner, gitignored (four tunables only)
 
 The parser is strict: ``KEY=VALUE`` lines, ``#`` comments, no shell evaluation.
-Everything else in the stack (manifests, fleet, tests, auto-tune) is derived
-from the resulting Config object.
+Everything else in the stack (manifests, fleet, tests) is derived from the
+resulting Config object.
 """
 
 from __future__ import annotations
@@ -56,8 +55,6 @@ HOST_ONLY_KEYS = (
 
 # Host-only keys every host layer must define (LOCAL_APP_PORTS is optional).
 HOST_REQUIRED_KEYS = ("GPU_COUNT", "HOST_DATA_ROOT", "HOST_LAN_IP")
-
-TUNABLE_KEYS = ("THREADS", "THREADS_HTTP", "CACHE_RAM_MB", "REASONING_BUDGET")
 
 INT_KEYS = {
     "NODE_PORT",
@@ -134,13 +131,6 @@ def _load_host_layer(path: Path) -> dict[str, str]:
     missing = [k for k in HOST_REQUIRED_KEYS if k not in values]
     if missing:
         raise ConfigError(f"{path}: missing host-only key(s): {', '.join(missing)}")
-    return values
-
-
-def _load_tuned_layer(path: Path) -> dict[str, str]:
-    values = _parse_env_file(path)
-    allowed = set(TUNABLE_KEYS)
-    _check_keys(path, values, allowed)
     return values
 
 
@@ -229,12 +219,11 @@ def _to_int(path_label: str, key: str, value: str) -> int:
 def _build_config(
     defaults: dict[str, str],
     host: dict[str, str],
-    tuned: dict[str, str],
     meta: dict[str, Any],
 ) -> Config:
     values_str: dict[str, str] = {}
     sources: dict[str, str] = {}
-    for layer_name, layer in (("defaults", defaults), ("host", host), ("tuned", tuned)):
+    for layer_name, layer in (("defaults", defaults), ("host", host)):
         for key, value in layer.items():
             values_str[key] = value
             sources[key] = layer_name
@@ -315,7 +304,7 @@ def _build_config(
                 "cdp_url": f"http://127.0.0.1:{cdp_port}",
                 "gui_port": gui_port,
                 "gui_url": f"https://127.0.0.1:{gui_port}",
-                "worktree": f".worktrees/qa-{i}",
+                "slot_dir": f".state/slots/qa-{i}",
                 "llm_url": derived["LLM_URL"],
             }
         )
@@ -345,16 +334,6 @@ def validate_config(cfg: Config) -> None:
     check_int("BROWSER_HEIGHT", 480, 2160)
     check_int("CDP_PORT_BASE", 1, 65535)
     check_int("GUI_PORT_BASE", 1, 65535)
-
-    try:
-        from lib.guardrails import TUNABLE_GRID
-
-        for key, grid in TUNABLE_GRID.items():
-            val = getattr(cfg, key)
-            if val not in grid:
-                problems.append(f"{key}={val} not in allowed grid {grid}")
-    except Exception as exc:  # pragma: no cover
-        problems.append(f"cannot validate tunables: {exc}")
 
     # Port range checks (only when bases parse as ints).
     bases_ok = all(
@@ -434,13 +413,12 @@ def load_config(
     *,
     require_host: bool = False,
     host_path: Path | str | None = None,
-    include_tuned: bool = True,
     allow_example_fallback: bool = True,
 ) -> Config:
     """Load and validate the layered configuration.
 
     When ``config/host.env`` is absent:
-      * ``require_host=True`` raises ConfigError mentioning ``./bb init-host``;
+      * ``require_host=True`` raises ConfigError mentioning ``./bin/bb.py init-host``;
       * otherwise, if allowed, ``config/host.env.example`` is used as the host
         layer for offline previews and a note is recorded in ``cfg.meta``.
     """
@@ -453,7 +431,6 @@ def load_config(
         "host_fallback": False,
         "host_layer_present": False,
         "host_layer_path": "",
-        "tuned_layer_present": False,
     }
 
     if host_path is not None:
@@ -473,7 +450,7 @@ def load_config(
             meta["note"] = f"host layer: {hp}"
         elif require_host:
             raise ConfigError(
-                f"missing {hp}: run ./bb init-host (or copy config/host.env.example to config/host.env)"
+                f"missing {hp}: run ./bin/bb.py init-host or ./bin/bb.py up (or copy config/host.env.example to config/host.env)"
             )
         elif allow_example_fallback and (root / "config" / "host.env.example").exists():
             host = _load_host_layer(root / "config" / "host.env.example")
@@ -481,24 +458,36 @@ def load_config(
             meta["host_layer_path"] = str(root / "config" / "host.env.example")
             meta["note"] = (
                 "config/host.env not found; using config/host.env.example as host layer "
-                "(offline preview only — run ./bb init-host for this host)"
+                "(offline preview only — run ./bin/bb.py init-host for this host)"
             )
         else:
             raise ConfigError(
-                f"missing {hp}: run ./bb init-host (or copy config/host.env.example to config/host.env)"
+                f"missing {hp}: run ./bin/bb.py init-host or ./bin/bb.py up (or copy config/host.env.example to config/host.env)"
             )
 
-    tuned: dict[str, str] = {}
-    tuned_path = root / ".state" / "tuned.env"
-    if include_tuned:
-        if tuned_path.exists():
-            tuned = _load_tuned_layer(tuned_path)
-            meta["tuned_layer_present"] = True
-            meta["tuned_layer_path"] = str(tuned_path)
-        else:
-            meta["tuned_layer_path"] = str(tuned_path)
+    return _build_config(defaults, host, meta)
 
-    return _build_config(defaults, host, tuned, meta)
+
+MODEL_MIN_BYTES = {
+    "shard1": 40_000_000_000,
+    "shard2": 21_000_000_000,
+    "mmproj": 900_000_000,
+}
+
+
+def model_requirements(cfg: Config) -> list[dict[str, Any]]:
+    """Required model files with minimum sane byte sizes (shared by download/preflight)."""
+    rows = [
+        {"label": "shard1", "path": cfg.MODEL_SHARD1_HOST_PATH, "min_bytes": MODEL_MIN_BYTES["shard1"]},
+    ]
+    if cfg.MODEL_SHARD2_HOST_PATH:
+        rows.append(
+            {"label": "shard2", "path": cfg.MODEL_SHARD2_HOST_PATH, "min_bytes": MODEL_MIN_BYTES["shard2"]}
+        )
+    rows.append(
+        {"label": "mmproj", "path": cfg.MMPROJ_HOST_PATH, "min_bytes": MODEL_MIN_BYTES["mmproj"]}
+    )
+    return rows
 
 
 def format_config(cfg: Config) -> str:
@@ -506,7 +495,7 @@ def format_config(cfg: Config) -> str:
     lines: list[str] = []
     if cfg.meta.get("note"):
         lines.append(f"# {cfg.meta['note']}")
-    lines.append("# Effective configuration (precedence: defaults < host < tuned)")
+    lines.append("# Effective configuration (precedence: defaults < host)")
     lines.append("")
     lines.append("## Values")
     for key in sorted(cfg.values):
@@ -526,7 +515,7 @@ def format_config(cfg: Config) -> str:
     for slot in cfg.slots:
         lines.append(
             f"slot {slot['slot']}: pod={slot['pod']} cdp={slot['cdp_url']} "
-            f"gui={slot['gui_url']} worktree={slot['worktree']} llm={slot['llm_url']}"
+            f"gui={slot['gui_url']} slot_dir={slot['slot_dir']} llm={slot['llm_url']}"
         )
     lines.append("")
     lines.append("## Sources")

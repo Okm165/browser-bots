@@ -1,74 +1,59 @@
 # Configuration
 
-Three small layers, one strict parser (`lib/config.py`). Everything else in the
-deployment is derived from these keys — there are no duplicated paths, ports or
-arg lists elsewhere.
+One strict parser (`lib/config.py`), two `KEY=VALUE` layers (no shell
+evaluation), precedence `config/defaults.env` < `config/host.env`. Unknown keys
+or malformed lines are rejected. Run `./bin/bb.py config` to print effective values,
+derivation and sources.
 
-| Layer | File | In git? | May contain |
+| Layer | File | Tracked? | May contain |
 |---|---|---|---|
-| Generic | `config/defaults.env` | yes | complete reference-deployment defaults |
-| Host specialization | `config/host.env` | **no** (gitignored) | any generic key override + host-only keys |
-| Tuned | `.state/tuned.env` | **no** (gitignored) | only `THREADS`, `THREADS_HTTP`, `CACHE_RAM_MB`, `REASONING_BUDGET` |
+| Generic defaults | `config/defaults.env` | yes | complete reference-deployment defaults |
+| Host specialization | `config/host.env` | **no** (gitignored) | overrides for any generic key + host-only keys |
 
-Precedence: `defaults.env` < `config/host.env` < `.state/tuned.env`.
-Format: `KEY=VALUE`, `#` comments, no shell evaluation; unknown keys per layer
-are rejected. Run `./bb init-host` to create `config/host.env` and
-`./bb config` to print the effective merged values, derivation and sources.
+`./bin/bb.py init-host` creates gitignored `config/host.env`;
+`config/host.env.example` is the tracked template.
 
-## Key reference (`config/defaults.env`)
+## Keys (`config/defaults.env`)
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LLM_NAMESPACE` | `llm-inference` | namespace for the single llama.cpp pod (PSA privileged for `IPC_LOCK`) |
-| `QA_NAMESPACE` | `qa-browsers` | namespace for Chromium pods + NetworkPolicy |
-| `LLM_NAME` | `llamacpp-qwen4` | Deployment/Service name |
-| `LLM_ALIAS` | `qwen4-35b-a3b` | served model alias (OpenAI API) |
-| `NODE_PORT` | `30080` | NodePort for the LLM Service (30000..32767) |
+| `LLM_NAMESPACE` / `QA_NAMESPACE` | `llm-inference` / `qa-browsers` | namespaces for llama pod and browsers |
+| `LLM_NAME` / `LLM_ALIAS` | `llamacpp-qwen4` / `qwen4-35b-a3b` | Deployment/Service name and served model alias |
+| `NODE_PORT` | `30080` | LLM NodePort (30000..32767) |
 | `BOTS` | `4` | Chromium pods = LLM slots (1..8) |
 | `SLOT_CTX` | `131072` | per-slot context (65536..262144) |
 | `CDP_PORT_BASE` / `GUI_PORT_BASE` | `9220` / `3010` | host port for slot `i` = base + `i` |
 | `BROWSER_WIDTH` / `BROWSER_HEIGHT` | `1440` / `900` | Chromium window + Selkies desktop size |
-| `MODEL_REPO` | `unsloth/Qwen4-35B-A3B-GGUF` | Hugging Face repo |
-| `MODEL_QUANT` | `UD-Q8_K_XL` | quant subdirectory |
-| `MODEL_FILE` | `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | shard 1 filename |
-| `MMPROJ_FILE` | `mmproj-BF16.gguf` | vision projector filename |
-| `LLAMA_IMAGE` | pinned `ghcr.io/stew675/llama-cpp-rdna-boosts:...r483` | llama.cpp ROCm image |
-| `CHROMIUM_IMAGE` | `lscr.io/linuxserver/chromium:latest` | unbranded Chromium + Selkies |
-| `INIT_IMAGE` | `busybox:1.36.1` | golden-profile seeding init container |
-| `WALLETS` | `metamask,rabby` | unpacked extension dirs under `EXT_ROOT` |
-| `THREADS` / `THREADS_HTTP` | `16` / `8` | llama tunables (auto-tune grid) |
-| `CACHE_RAM_MB` | `4096` | prompt prefix cache MiB (grid 2048/4096/8192) |
-| `REASONING_BUDGET` | `8192` | reasoning token budget (grid 4096/8192) |
+| `MODEL_REPO` / `MODEL_QUANT` | `unsloth/Qwen4-35B-A3B-GGUF` / `UD-Q8_K_XL` | Hugging Face source |
+| `MODEL_FILE` / `MMPROJ_FILE` | shard 1 / `mmproj-BF16.gguf` | model and vision projector filenames |
+| `LLAMA_IMAGE` / `CHROMIUM_IMAGE` / `INIT_IMAGE` | pinned r483 ROCm / LinuxServer Chromium / busybox 1.36.1 | pod images |
+| `WALLETS` | `metamask,rabby` | optional unpacked extensions under `EXT_ROOT` |
+| `THREADS` / `THREADS_HTTP` | `8` / `4` | llama server thread settings |
+| `CACHE_RAM_MB` / `REASONING_BUDGET` | `4096` / `8192` | prompt cache MiB / reasoning tokens |
 
-## Host-only keys (`config/host.env`)
+Host-only keys (`config/host.env`): `GPU_COUNT` (2..8, must equal allocatable
+`amd.com/gpu`), `HOST_DATA_ROOT` (parent of `.models`, `.extensions`,
+`.browser-golden-profile`), `HOST_LAN_IP` (node IPv4), and optional
+`LOCAL_APP_PORTS` (e.g. `3000,5173,8545`; allows browser egress to
+`HOST_LAN_IP/32` on those TCP ports only).
 
-| Key | Example (this host) | Meaning |
-|---|---|---|
-| `GPU_COUNT` | `4` | GPUs to shard across (2..8); must equal allocatable `amd.com/gpu` |
-| `HOST_DATA_ROOT` | `/home/bartosz/workshop/k8s-gpu-cluster` | parent of `.models`, `.extensions`, `.browser-golden-profile` |
-| `HOST_LAN_IP` | `10.4.4.102` | node/workstation IPv4 |
-| `LOCAL_APP_PORTS` | *(unset)* `3000,5173,8545` | optional: allow browser egress to `HOST_LAN_IP/32` on these TCP ports |
+## Derivation
 
-## Derivation (`lib/config.py`)
-
-- `SLOTS = BOTS`; `TOTAL_CTX = BOTS × SLOT_CTX`
-- `GPU_DEVICES = ROCm0,...,ROCm{GPU_COUNT-1}`; `TENSOR_SPLIT = 1,...,1` (same count)
-- `MMPROJ_DEVICE = ROCm{GPU_COUNT-1}` (last GPU)
+- `SLOTS = BOTS`; `TOTAL_CTX = BOTS x SLOT_CTX`.
+- `GPU_DEVICES = ROCm0,...,ROCm{GPU_COUNT-1}`; `TENSOR_SPLIT` = same count of
+  `1`s; `MMPROJ_DEVICE = ROCm{GPU_COUNT-1}`.
 - `MODELS_ROOT = HOST_DATA_ROOT/.models`; `EXT_ROOT = HOST_DATA_ROOT/.extensions`;
-  `GOLDEN_ROOT = HOST_DATA_ROOT/.browser-golden-profile`
-- `MODEL_DIR = basename(MODEL_REPO)`; container paths `/models/${MODEL_DIR}/...`
-- `LLM_URL = http://127.0.0.1:${NODE_PORT}/v1`
-- slot `i`: pod `chromium-${i}`, CDP `127.0.0.1:${CDP_PORT_BASE+i}`,
-  GUI `https://127.0.0.1:${GUI_PORT_BASE+i}`, worktree `.worktrees/qa-${i}`
-- `EXTENSION_FLAGS = /extensions/<wallet>` for each wallet in `WALLETS`
-- `WINDOW_SIZE = ${BROWSER_WIDTH},${BROWSER_HEIGHT}`
+  `GOLDEN_ROOT = HOST_DATA_ROOT/.browser-golden-profile`.
+- `MODEL_DIR = basename(MODEL_REPO)`; `LLM_URL = http://127.0.0.1:${NODE_PORT}/v1`.
+- Slot `i`: pod `chromium-${i}`, CDP `127.0.0.1:${CDP_PORT_BASE+i}`, GUI
+  `https://127.0.0.1:${GUI_PORT_BASE+i}`, OpenCode project
+  `.state/slots/qa-${i}` (generated by `./bin/bb.py slots`, no git worktree).
+- `EXTENSION_FLAGS = /extensions/<wallet>` per configured wallet; the launcher
+  adds `--load-extension` only for dirs containing `manifest.json`.
+- `WINDOW_SIZE = ${BROWSER_WIDTH},${BROWSER_HEIGHT}`. `lib/guardrails.py` builds
+  and validates llama args from these derived values.
 
-The llama args (`lib/guardrails.py`) are built from these derivations; preflight
-fails if `GPU_COUNT` differs from the node's allocatable GPUs.
-
-## Porting example (another host)
-
-`config/host.env` on a 2-GPU / 2-bot workstation with 64K slots and different ports:
+## Porting example (2-GPU / 2-bot host)
 
 ```dotenv
 GPU_COUNT=2
@@ -84,21 +69,12 @@ BROWSER_HEIGHT=800
 # LOCAL_APP_PORTS=3000,5173,8545
 ```
 
-That renders `--device ROCm0,ROCm1 --tensor-split 1,1 --mmproj-device ROCm1`,
-`amd.com/gpu: "2"`, `--parallel 2 --ctx-size 131072`, two Chromium replicas,
-and host ports `9320..9321` / `3110..3111`. Validate any host with
-`./bb config && ./bb render && ./bb preflight`.
+Renders `--device ROCm0,ROCm1 --tensor-split 1,1 --mmproj-device ROCm1`,
+`amd.com/gpu: "2"`, `--parallel 2 --ctx-size 131072`, 2 Chromium replicas and
+host ports `9320..9321` / `3110..3111`. Validate with
+`./bin/bb.py config && ./bin/bb.py render && ./bin/bb.py preflight`.
 
-## Why gitignored
-
-Host paths, GPU counts, LAN IPs, tuned results, rendered manifests, port-forward
-state and slot worktrees are machine-specific or runtime artifacts. Keeping them
-out of git makes the public repo portable and safe to share; only generic
-defaults, the documented example and the config guide are tracked.
-
-## Auto-tune
-
-`./bb tune run` benchmarks `.state/tuned.env` candidates (four tunables only),
-validates every render through `lib/guardrails.py`, applies the winner, and
-writes `.state/tune/{runs.jsonl,latest.json,report.md}`. `./bb tune restore`
-removes `.state/tuned.env`, re-renders, applies and smoke-verifies the baseline.
+Host paths, GPU counts, LAN IPs, rendered manifests, fleet state, generated slot
+projects and MCP scratch are machine/runtime artifacts and **gitignored**.
+Browser profile/cache/downloads stay inside the Chromium pods. Only generic
+defaults, the host example, README and this file are tracked.

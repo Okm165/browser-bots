@@ -20,14 +20,13 @@ from typing import Any, Callable
 import yaml
 
 from lib import extid, guardrails, manifests
-from lib.config import GENERIC_KEYS, HOST_ONLY_KEYS, ConfigError, load_config
+from lib.config import load_config
 
 # Files that legitimately contain forbidden-token literals as definitions/tests.
 FORBIDDEN_SCAN_ALLOWLIST = {
     "lib/guardrails.py",
     "lib/static_checks.py",
     "tests/test_guardrails.py",
-    "tests/test_autotune.py",
 }
 
 # Assemble forbidden scan tokens programmatically (keeps this file readable and
@@ -51,7 +50,7 @@ FORBIDDEN_TOKENS: list[str] = (
     ]
 )
 
-EXCLUDED_SCAN_DIRS = {"docs", ".context", ".state", ".render", ".worktrees", ".git", "__pycache__"}
+EXCLUDED_SCAN_DIRS = {"docs", ".state", ".render", ".git", "__pycache__", ".playwright-mcp"}
 
 
 def parse_jsonc(text: str) -> Any:
@@ -123,9 +122,8 @@ def parse_jsonc(text: str) -> Any:
     return json.loads("".join(result))
 
 
-def make_cfg(root: Path, host_overrides: dict[str, str] | None = None,
-             tuned: dict[str, str] | None = None, include_tuned: bool = True):
-    """Build a Config from defaults + example host + optional overrides/tuned."""
+def make_cfg(root: Path, host_overrides: dict[str, str] | None = None):
+    """Build a Config from defaults + example host + optional overrides."""
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         (tmp / "config").mkdir()
@@ -143,16 +141,7 @@ def make_cfg(root: Path, host_overrides: dict[str, str] | None = None,
             base = "\n".join(lines) + "\n"
         (tmp / "config" / "host.env").write_text(base, encoding="utf-8")
         shutil.copy2(root / "config" / "host.env.example", tmp / "config" / "host.env.example")
-        if tuned is not None:
-            (tmp / ".state").mkdir()
-            (tmp / ".state" / "tuned.env").write_text(
-                "".join(f"{k}={v}\n" for k, v in tuned.items()), encoding="utf-8"
-            )
-        return load_config(tmp, require_host=True, include_tuned=include_tuned)
-
-
-def _norm_config(cfg: Any) -> Any:
-    return cfg
+        return load_config(tmp, require_host=True)
 
 
 def _find(resources: list[dict], kind: str, name: str | None = None) -> list[dict]:
@@ -210,6 +199,31 @@ def _walk_files(root: Path) -> list[Path]:
     return files
 
 
+def _scan_files(root: Path) -> list[Path]:
+    """Tracked text files when in git; filesystem walk fallback otherwise."""
+    if (root / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if proc.returncode == 0:
+                files: list[Path] = []
+                for rel in proc.stdout.split("\0"):
+                    if not rel:
+                        continue
+                    rel_parts = Path(rel).parts
+                    if any(part in EXCLUDED_SCAN_DIRS for part in rel_parts):
+                        continue
+                    path = root / rel
+                    if path.is_file() and path.suffix not in (".pyc", ".png", ".jpg", ".gz"):
+                        files.append(path)
+                return sorted(files)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return _walk_files(root)
+
+
 def _read_text(path: Path) -> str | None:
     try:
         data = path.read_bytes()
@@ -257,10 +271,14 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         ns_llm = _find(resources, "Namespace", cfg.LLM_NAMESPACE)[0]
         ns_qa = _find(resources, "Namespace", cfg.QA_NAMESPACE)[0]
         assert ns_llm["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "privileged"
-        assert ns_qa["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "baseline"
-        assert ns_qa["metadata"]["labels"]["pod-security.kubernetes.io/warn"] == "baseline"
+        # baseline PSA forbids the hostPath volumes required for operator-supplied
+        # extensions and golden profile; the pod's own securityContext is hardened.
+        assert ns_qa["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "privileged"
         assert len(yaml_roundtrip) == len(resources)
-        return f"namespaces {cfg.LLM_NAMESPACE}(privileged) + {cfg.QA_NAMESPACE}(baseline), YAML round-trip ok"
+        return (
+            f"namespaces {cfg.LLM_NAMESPACE}(privileged) + {cfg.QA_NAMESPACE}(privileged for "
+            "hostPath operator volumes; hardened pod), YAML round-trip ok"
+        )
 
     def r02() -> str:
         deps = _find(resources, "Deployment")
@@ -321,15 +339,15 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         assert "--no-kv-unified" in args
         assert _arg_value(args, "--fit") == "off"
         assert _arg_value(args, "--cache-ram") == "4096"
-        assert _arg_value(args, "--threads") == "16"
-        assert _arg_value(args, "--threads-http") == "8"
+        assert _arg_value(args, "--threads") == "8"
+        assert _arg_value(args, "--threads-http") == "4"
         assert _arg_value(args, "--reasoning-budget") == "8192"
         assert _arg_value(args, "-b") == "2048" and _arg_value(args, "-ub") == "1024"
         assert _arg_value(args, "--image-max-tokens") == "1024"
         kwargs = json.loads(_arg_value(args, "--chat-template-kwargs"))
         assert kwargs == {"reasoning_effort": "low", "preserve_thinking": True}
         assert _arg_value(args, "--presence-penalty") == "0.5"
-        return "pinned args pass guardrails with derived devices/split/ctx and tunables"
+        return "pinned args pass guardrails with derived devices/split/ctx"
 
     def r06() -> str:
         pinned = "ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2-v19-8e821c729-r483"
@@ -341,10 +359,10 @@ def run_static_checks(root: Path) -> tuple[int, int]:
 
     def r07() -> str:
         res = llm_container["resources"]
-        assert res["requests"] == {"cpu": "8", "memory": "40Gi", "amd.com/gpu": "4"}
-        assert res["limits"] == {"cpu": "24", "memory": "80Gi", "amd.com/gpu": "4"}
+        assert res["requests"] == {"cpu": "8", "memory": "40Gi", "ephemeral-storage": "1Gi", "amd.com/gpu": "4"}
+        assert res["limits"] == {"cpu": "24", "memory": "80Gi", "ephemeral-storage": "4Gi", "amd.com/gpu": "4"}
         assert _env_map(llm_container).get("GGML_CUDA_P2P") == "1"
-        return "requests 8/40Gi/4 GPU, limits 24/80Gi/4 GPU, GGML_CUDA_P2P=1"
+        return "requests 8/40Gi/1Gi/4 GPU, limits 24/80Gi/4Gi/4 GPU, GGML_CUDA_P2P=1"
 
     def r08() -> str:
         sp, rp, lp = (
@@ -412,28 +430,40 @@ def run_static_checks(root: Path) -> tuple[int, int]:
             assert env.get(key) == value, f"{key}={env.get(key)!r} != {value!r}"
         cli = env["CHROME_CLI"]
         assert "--remote-debugging-port=9222" in cli
+        # Chromium 136+ ignores remote debugging on the default profile dir.
+        assert "--user-data-dir=/config/chromium-cdp" in cli
         assert "--window-size=1440,900" in cli
-        assert "--load-extension=/extensions/metamask,/extensions/rabby" in cli
         assert "--remote-debugging-address" not in cli
-        return "env values, CHROME_CLI window/extensions, no remote-debugging-address"
+        # Missing extension dirs with --load-extension hang Chromium 156 CDP,
+        # so the launcher adds the flag only for installed extensions.
+        assert "--load-extension" not in cli
+        assert env.get("CHROME_EXTENSION_PATHS") == "/extensions/metamask,/extensions/rabby"
+        script = chrome_pod_spec["initContainers"][0]["command"][2]
+        assert 'CHROME_EXTENSION_PATHS' in script and 'manifest.json' in script
+        assert 'extra="--load-extension=$ext"' in script
+        return "env values, CHROME_CLI window/non-default user-data-dir, extension flag built only for installed dirs"
 
     def r13() -> str:
-        rp, lp = chrome["readinessProbe"], chrome["livenessProbe"]
-        for probe in (rp, lp):
+        sp, rp, lp = (
+            chrome["startupProbe"], chrome["readinessProbe"], chrome["livenessProbe"]
+        )
+        for probe in (sp, rp, lp):
             assert "exec" in probe and "httpGet" not in probe
             cmd = probe["exec"]["command"]
             assert cmd[0] == "sh" and cmd[1] == "-c"
             assert "http://127.0.0.1:9222/json/version" in cmd[2]
         assert "https://127.0.0.1:3001/" in rp["exec"]["command"][2]
+        assert sp["initialDelaySeconds"] == 5 and sp["periodSeconds"] == 5
+        assert sp["failureThreshold"] == 36
         assert rp["initialDelaySeconds"] == 8 and rp["periodSeconds"] == 5
         assert rp["timeoutSeconds"] == 3 and rp["failureThreshold"] == 12
         assert (lp["initialDelaySeconds"], lp["periodSeconds"], lp["timeoutSeconds"]) == (20, 15, 5)
-        return "exec probes against loopback CDP + Selkies HTTPS, no httpGet on 9222"
+        return "exec probes against loopback CDP + Selkies HTTPS (startupProbe gates slow Chromium boot), no httpGet"
 
     def r14() -> str:
         res = chrome["resources"]
-        assert res["requests"] == {"cpu": "500m", "memory": "1Gi"}
-        assert res["limits"] == {"cpu": "2", "memory": "2Gi"}
+        assert res["requests"] == {"cpu": "500m", "memory": "1Gi", "ephemeral-storage": "1Gi"}
+        assert res["limits"] == {"cpu": "2", "memory": "2Gi", "ephemeral-storage": "4Gi"}
         inits = chrome_pod_spec.get("initContainers", [])
         assert len(inits) == 1
         init = inits[0]
@@ -442,9 +472,21 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         assert isec["allowPrivilegeEscalation"] is False
         assert isec["capabilities"]["drop"] == ["ALL"]
         assert set(isec["capabilities"]["add"]) == {"CHOWN", "DAC_OVERRIDE", "FOWNER"}
+        assert init["resources"] == {
+            "requests": {"cpu": "50m", "memory": "64Mi"},
+            "limits": {"cpu": "250m", "memory": "256Mi"},
+        }
         script = init["command"][2]
         assert "/golden-profile" in script and "chown -R 1000:1000 /config" in script
-        return "browser resources + seed-profile init container security/copy/chown"
+        assert "chromium-cdp" in script
+        # LinuxServer's wrapped-chromium passes bare --load-extension / --user-data-dir
+        # which breaks Chromium 156 CDP with valued flags; our launcher calls Chromium directly.
+        assert "/usr/lib/chromium/chromium" in script
+        assert "/config/.config/labwc/autostart" in script
+        assert "env -i HOME=/config" in script and "DISPLAY=:0" in script
+        assert "TMPDIR=/config/tmp" in script and "mkdir -p /config/tmp" in script
+        assert "SingletonLock" in script
+        return "browser + init resources, seed-profile init (golden->cdp profile, clean autostart launcher)"
 
     def r15() -> str:
         vols = {v["name"]: v for v in chrome_pod_spec["volumes"]}
@@ -472,12 +514,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         data = json.loads(cms[0]["data"]["policies.json"])
         expected = {
             "DeveloperToolsAvailability": 1,
-            "ExtensionDeveloperModeSettings": 0,
-            "PasswordManagerEnabled": False,
-            "AutofillAddressEnabled": False,
-            "AutofillCreditCardEnabled": False,
             "MetricsReportingEnabled": False,
-            "DefaultNotificationsSetting": 2,
             "BackgroundModeEnabled": False,
         }
         assert data == expected, f"policies mismatch: {data}"
@@ -593,7 +630,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
     def h01() -> str:
         hits: list[str] = []
         scanned = 0
-        for path in _walk_files(root):
+        for path in _scan_files(root):
             rel = path.relative_to(root).as_posix()
             if rel in FORBIDDEN_SCAN_ALLOWLIST:
                 continue
@@ -644,20 +681,23 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         pw = servers["playwright"]
         assert pw["type"] == "local" and pw["codemode"] is False
         cmd = pw["command"]
-        for item in ("@playwright/mcp@latest", "--cdp-endpoint", "http://127.0.0.1:9220",
-                     "--caps", "vision,testing,network,devtools"):
+        for item in ("@playwright/mcp@0.0.87", "--cdp-endpoint", "http://127.0.0.1:9220",
+                     "--caps", "vision,pdf,devtools", "--ignore-https-errors",
+                     "--grant-permissions",
+                     "clipboard-read,clipboard-write,geolocation,notifications"):
             assert item in cmd, f"playwright command missing {item}"
         assert cmd[cmd.index("--cdp-endpoint") + 1] == "http://127.0.0.1:9220"
-        assert cmd[cmd.index("--caps") + 1] == "vision,testing,network,devtools"
+        assert cmd[cmd.index("--caps") + 1] == "vision,pdf,devtools"
         cd = servers["chrome-devtools"]
         assert cd["codemode"] is False
         ccmd = cd["command"]
-        for item in ("chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9220",
+        for item in ("chrome-devtools-mcp@1.16.0", "--browserUrl", "http://127.0.0.1:9220",
                      "--no-usage-statistics"):
             assert item in ccmd, f"chrome-devtools command missing {item}"
         assert ccmd[ccmd.index("--browserUrl") + 1] == "http://127.0.0.1:9220"
         assert "skills" not in doc
         assert "provider" not in doc
+        assert all("@latest" not in str(v) for v in (cmd, ccmd)), "pin MCP package versions"
 
         def no_npm(obj: Any) -> None:
             if isinstance(obj, dict):
@@ -680,11 +720,11 @@ def run_static_checks(root: Path) -> tuple[int, int]:
 
     def h04() -> str:
         gi = (root / ".gitignore").read_text(encoding="utf-8")
-        for entry in ("/config/host.env", "/.state/", "/.render/", "/.worktrees/"):
+        for entry in ("/config/host.env", "/.state/", "/.render/", "/.playwright-mcp/"):
             assert entry in gi.splitlines(), f".gitignore missing {entry}"
         if (root / ".git").exists():
-            for rel in ("config/host.env", ".state/tuned.env", ".render/manifests.yaml",
-                        ".worktrees/qa-0"):
+            for rel in ("config/host.env", ".state/slots/qa-0",
+                        ".render/manifests.yaml", ".playwright-mcp/page.yml"):
                 rc = subprocess.run(
                     ["git", "-C", str(root), "check-ignore", "-q", rel], capture_output=True
                 ).returncode
@@ -698,17 +738,17 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         return ".gitignore entries present (git repo not initialized yet; check-ignore skipped)"
 
     def h05() -> str:
-        bb = root / "bb"
-        assert bb.exists() and os.access(bb, os.X_OK), "bb is missing or not executable"
+        bb = root / "bin" / "bb.py"
+        assert bb.exists() and os.access(bb, os.X_OK), "bin/bb.py is missing or not executable"
         comp = subprocess.run(
-            [sys.executable, "-m", "compileall", "-q", "bb", "lib", "tests"],
+            [sys.executable, "-m", "compileall", "-q", "bin/bb.py", "lib", "tests"],
             cwd=str(root), capture_output=True, text=True, timeout=60,
         )
         assert comp.returncode == 0, f"compileall failed: {comp.stdout}{comp.stderr}"
         bad: list[str] = []
         for path in root.rglob("*"):
             rel_parts = path.relative_to(root).parts
-            if any(p in {".context", ".state", ".render", ".worktrees", ".git"} for p in rel_parts):
+            if any(p in {".state", ".render", ".git", ".playwright-mcp"} for p in rel_parts):
                 continue
             if path.is_file() and (
                 path.name == "Makefile"
@@ -717,7 +757,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
             ):
                 bad.append(path.relative_to(root).as_posix())
         assert not bad, f"forbidden tooling files present: {bad}"
-        return "bb executable; compileall clean; no shell scripts/Makefile/kustomization"
+        return "bin/bb.py executable; compileall clean; no shell scripts/Makefile/kustomization"
 
     def h06() -> str:
         key = "c3ludGhldGljLWRlci1ibG9iLWZvci1leHRpZC1rbm93bi1hbnN3ZXI="
@@ -788,7 +828,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         assert "Use when" in desc and "wallet" in desc.lower() and "MetaMask" in desc
         low = sbody.lower()
         for phrase in ("browser_tabs", "chrome-extension://", "chainid", "metaMask".lower(),
-                       "re-lock", "./bb fleet reset"):
+                       "re-lock", "./bin/bb.py fleet reset"):
             assert phrase in low, f"skill body missing {phrase!r}"
         assert "mainnet" in low and ("reject" in low or "refuse" in low)
         agents = (root / "agent" / "AGENTS.md").read_text(encoding="utf-8")
@@ -800,24 +840,6 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         return "skill frontmatter/playbook phrases and AGENTS.md contract checks pass"
 
     def h09() -> str:
-        baseline = {"THREADS": 16, "THREADS_HTTP": 8, "CACHE_RAM_MB": 4096, "REASONING_BUDGET": 8192}
-        for key, val in baseline.items():
-            assert val in guardrails.TUNABLE_GRID[key], f"{key} baseline {val} not in grid"
-        count = 0
-        for t in guardrails.TUNABLE_GRID["THREADS"]:
-            for h in guardrails.TUNABLE_GRID["THREADS_HTTP"]:
-                for c in guardrails.TUNABLE_GRID["CACHE_RAM_MB"]:
-                    for b in guardrails.TUNABLE_GRID["REASONING_BUDGET"]:
-                        overrides = {
-                            "THREADS": str(t),
-                            "THREADS_HTTP": str(h),
-                            "CACHE_RAM_MB": str(c),
-                            "REASONING_BUDGET": str(b),
-                        }
-                        ccfg = make_cfg(root, overrides)
-                        probs = guardrails.validate_args(guardrails.build_args(ccfg), ccfg)
-                        assert not probs, f"grid {t}/{h}/{c}/{b} rejected: {probs}"
-                        count += 1
         for overrides in (
             {"GPU_COUNT": "2", "BOTS": "2", "SLOT_CTX": "65536"},
             {"BOTS": "1"},
@@ -831,41 +853,40 @@ def run_static_checks(root: Path) -> tuple[int, int]:
             (["--ctx-size", "262144"], "262144"),
             (["--device", "ROCm0,ROCm1,ROCm2"], "ROCm0,ROCm1,ROCm2"),
             (["--tensor-split", "2,1,1,1"], "2,1,1,1"),
+            (["--threads", "16"], "16"),
         ]
         for (flag, newval), _ in bad_mutations:
             mutated = list(args)
             idx = mutated.index(flag)
             mutated[idx + 1] = newval
             assert guardrails.validate_args(mutated, cfg), f"mutation {flag}={newval} not rejected"
-        return f"{count} grid combinations + 3 variants accepted; mismatched derivations rejected"
+        return "3 generic variants accepted; mismatched derivations rejected"
 
     def h10() -> str:
-        files = [
-            "README.md", "config/README.md",
-            "docs/plan.md", "docs/guidelines.md", "docs/tests-autotune.md",
-        ]
+        files = ["README.md", "config/README.md"]
         for rel in files:
             p = root / rel
             assert p.is_file() and p.stat().st_size > 0, f"missing/empty {rel}"
         readme = (root / "README.md").read_text(encoding="utf-8")
-        for phrase in ("./bb init-host", "./bb config", "./bb deploy", "./bb test",
-                       "./bb tune", "30080", "9220", "3010", "config/README.md",
+        for phrase in ("./bin/bb.py init-host", "./bin/bb.py config", "./bin/bb.py deploy",
+                       "./bin/bb.py up", "./bin/bb.py test",
+                       "30080", "9220", "3010", "config/README.md",
                        "opencode --standalone debug agents", "#high"):
             assert phrase in readme, f"README missing {phrase!r}"
         cre = (root / "config" / "README.md").read_text(encoding="utf-8")
-        for phrase in ("defaults.env", "host.env", "tuned.env", "GPU_COUNT",
+        for phrase in ("defaults.env", "host.env", "GPU_COUNT",
                        "HOST_DATA_ROOT", "HOST_LAN_IP", "LOCAL_APP_PORTS",
                        "GPU_COUNT=2", "BOTS=2", "SLOT_CTX=65536", "## Derivation"):
             assert phrase in cre, f"config/README.md missing {phrase!r}"
         assert "gitignore" in cre.lower()
-        return "README/config guide/docs present with required sections and links"
+        return "README and config guide present with required sections and links"
 
     def h11() -> str:
         # Assemble detector literals dynamically so this checker does not match itself.
         secret_header = "PRIVATE " + "KEY"
         hex_re = re.compile("0" + "x[0-9a-fA-F]{64}")
         hits = []
-        for path in _walk_files(root):
+        for path in _scan_files(root):
             text = _read_text(path)
             if text is None:
                 continue
@@ -877,39 +898,39 @@ def run_static_checks(root: Path) -> tuple[int, int]:
     def h12() -> str:
         with tempfile.TemporaryDirectory() as td:
             fixture = Path(td)
+            (fixture / "bin").mkdir()
             shutil.copytree(root / "config", fixture / "config")
             (fixture / "config" / "host.env").unlink(missing_ok=True)
-            shutil.copy2(root / "bb", fixture / "bb")
-            os.chmod(fixture / "bb", 0o755)
+            shutil.copy2(root / "bin" / "bb.py", fixture / "bin" / "bb.py")
+            os.chmod(fixture / "bin" / "bb.py", 0o755)
             shutil.copytree(
                 root / "lib", fixture / "lib",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+            shutil.copytree(
+                root / "agent", fixture / "agent",
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
             env = dict(os.environ)
             env.pop("BB_FAKE", None)
             r1 = subprocess.run(
-                [str(fixture / "bb"), "config"], cwd=str(fixture),
+                [str(fixture / "bin" / "bb.py"), "config"], cwd=str(fixture),
                 capture_output=True, text=True, timeout=30, env=env,
             )
-            assert r1.returncode == 0, f"bb config failed: {r1.stderr}"
+            assert r1.returncode == 0, f"bin/bb.py config failed: {r1.stderr}"
+            assert "Next: ./bin/bb.py init-host" in r1.stderr, r1.stderr
             out = r1.stdout
             for phrase in ("GPU_DEVICES=ROCm0,ROCm1,ROCm2,ROCm3", "TENSOR_SPLIT=1,1,1,1",
                            "SLOTS=4", "LLM_URL=http://127.0.0.1:30080/v1", "## Sources",
                            "slot 0:", "cdp=http://127.0.0.1:9220"):
-                assert phrase in out, f"bb config output missing {phrase!r}"
+                assert phrase in out, f"bin/bb.py config output missing {phrase!r}"
             r2 = subprocess.run(
-                [str(fixture / "bb"), "tune", "check"], cwd=str(fixture),
-                capture_output=True, text=True, timeout=60, env=env,
+                [str(fixture / "bin" / "bb.py"), "slots"], cwd=str(fixture),
+                capture_output=True, text=True, timeout=30, env=env,
             )
-            assert r2.returncode == 0, f"bb tune check failed: {r2.stdout}{r2.stderr}"
-            r3 = subprocess.run(
-                [str(fixture / "bb"), "tune", "dry-run"], cwd=str(fixture),
-                capture_output=True, text=True, timeout=60, env=env,
-            )
-            assert r3.returncode == 0, f"bb tune dry-run failed: {r3.stdout}{r3.stderr}"
-            for phrase in ("threads=", "cache=", "restart"):
-                assert phrase in r3.stdout.lower(), f"dry-run output missing {phrase!r}"
-        return "fresh-clone fixture (no host.env): config/tune check/tune dry-run exit 0"
+            assert r2.returncode == 0, f"bin/bb.py slots failed: {r2.stderr}"
+            assert (fixture / ".state" / "slots" / "qa-0" / "opencode.jsonc").is_file()
+        return "fresh-clone fixture (no host.env): config + slots exit 0"
 
     for cid, name, fn in [
         ("H-01", "forbidden-token scan", h01),
@@ -920,8 +941,8 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         ("H-06", "extension ID known-answer", h06),
         ("H-07", "agent V2 frontmatter/permissions/prompts", h07),
         ("H-08", "wallet skill + AGENTS.md contract", h08),
-        ("H-09", "tunable grid + generic variants guardrails", h09),
-        ("H-10", "README/config/docs completeness", h10),
+        ("H-09", "generic variants guardrails", h09),
+        ("H-10", "README/config completeness", h10),
         ("H-11", "no secret material", h11),
         ("H-12", "offline CLI on fresh-clone fixture", h12),
     ]:
@@ -946,7 +967,7 @@ def run_static_suite(root: Path) -> int:
     total_fail = 0
 
     unit = subprocess.run(
-        [sys.executable, "-m", "unittest", "tests.test_guardrails", "tests.test_autotune"],
+        [sys.executable, "-m", "unittest", "tests.test_guardrails"],
         cwd=str(root), capture_output=True, text=True, timeout=180,
     )
     if unit.returncode == 0:
@@ -965,9 +986,7 @@ def run_static_suite(root: Path) -> int:
 
     env = dict(os.environ)
     for label, argv in (
-        ("cli-config", [str(root / "bb"), "config"]),
-        ("cli-tune-check", [str(root / "bb"), "tune", "check"]),
-        ("cli-tune-dry-run", [str(root / "bb"), "tune", "dry-run"]),
+        ("cli-config", [str(root / "bin" / "bb.py"), "config"]),
     ):
         try:
             proc = subprocess.run(

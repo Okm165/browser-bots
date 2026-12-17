@@ -1,4 +1,4 @@
-"""Host-side fleet operations: port-forward supervisor, status, reset, worktrees.
+"""Host-side fleet operations: port-forward supervisor, status, reset, slot runtime dirs.
 
 Each slot owns one detached supervisor process (its own process group) that
 runs ``kubectl port-forward`` for the slot's Chromium pod and reconnects when
@@ -128,8 +128,12 @@ def _is_our_supervisor(pid: int, root: Path, slot: int) -> bool:
     if not args:
         return False
     joined = " ".join(args)
-    return "_fleet-supervise" in args and str(slot) in args and (
-        str(root / "bb") in joined or "bb" in Path(args[1] if len(args) > 1 else "").name
+    script = Path(args[1]).name if len(args) > 1 else ""
+    return (
+        "_fleet-supervise" in args
+        and str(slot) in args
+        and script in ("bb", "bb.py")
+        and str(root) in joined
     )
 
 
@@ -194,7 +198,7 @@ def _terminate_pid(pid: int, timeout: float = 3.0) -> None:
 
 
 def supervise_slot(cfg: Any, slot: int) -> int:
-    """Foreground supervisor loop for one slot (invoked by ``bb _fleet-supervise``)."""
+    """Foreground supervisor loop for one slot (invoked by ``bin/bb.py fleet _fleet-supervise``)."""
     info = cfg.slots[slot]
     cmd = [
         "kubectl",
@@ -237,26 +241,39 @@ def supervise_slot(cfg: Any, slot: int) -> int:
     return 0
 
 
-def up(cfg: Any, root: Path, wait_seconds: float = 30.0) -> int:
+def _slot_ready(slot_info: dict[str, Any], timeout: float = 1.0) -> bool:
+    return (
+        cdp_ready(slot_info["cdp_port"], timeout=timeout)
+        and gui_ready(slot_info["gui_port"], timeout=max(timeout, 2.0))
+    )
+
+
+def up(cfg: Any, root: Path, wait_seconds: float = 45.0) -> int:
     state = fleet_dir(root)
     state.mkdir(parents=True, exist_ok=True)
-    bb_path = root / "bb"
+    bb_path = root / "bin" / "bb.py"
     for slot_info in cfg.slots:
         slot = slot_info["slot"]
         pf = pid_file(root, slot)
+        old_pid = 0
+        alive = False
         if pf.exists():
             try:
                 old_pid = int(pf.read_text().strip())
             except (OSError, ValueError):
                 old_pid = 0
-            if old_pid > 0 and _is_our_supervisor(old_pid, root, slot):
-                _terminate_process_group(old_pid)
-            pf.unlink(missing_ok=True)
+            alive = old_pid > 0 and _is_our_supervisor(old_pid, root, slot)
+        if alive and _slot_ready(slot_info):
+            print(f"slot {slot}: supervisor pid={old_pid} already healthy; leaving running")
+            continue
+        if alive:
+            _terminate_process_group(old_pid)
+        pf.unlink(missing_ok=True)
         for orphan in _decode_kubectl_port_forward_pids(cfg, [slot]):
             _terminate_pid(orphan)
         with log_file(root, slot).open("ab") as log_fh:
             proc = subprocess.Popen(
-                [sys.executable, str(bb_path), "_fleet-supervise", str(slot)],
+                [sys.executable, str(bb_path), "fleet", "_fleet-supervise", str(slot)],
                 cwd=str(root),
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
@@ -267,21 +284,21 @@ def up(cfg: Any, root: Path, wait_seconds: float = 30.0) -> int:
 
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
-        if all(cdp_ready(s["cdp_port"], timeout=1.0) for s in cfg.slots):
+        if all(_slot_ready(s) for s in cfg.slots):
             break
         time.sleep(0.4)
 
     ok_all = True
     for s in cfg.slots:
-        ready = cdp_ready(s["cdp_port"], timeout=1.0)
+        ready = _slot_ready(s)
         ok_all = ok_all and ready
         print(
             f"slot {s['slot']}: pod={s['pod']} cdp={s['cdp_url']} gui={s['gui_url']} "
-            f"worktree={s['worktree']} ready={'yes' if ready else 'NO'}"
+            f"slot_dir={s['slot_dir']} ready={'yes' if ready else 'NO'}"
         )
     if not ok_all:
         print(
-            "fleet up: one or more CDP endpoints did not become ready "
+            "fleet up: one or more CDP/GUI endpoints did not become ready "
             f"within {int(wait_seconds)}s (see {state}/slot-*.log)",
             file=sys.stderr,
         )
@@ -392,17 +409,17 @@ def status(cfg: Any, root: Path) -> tuple[bool, list[str]]:
     return healthy == len(cfg.slots), lines
 
 
-def reset(cfg: Any, root: Path, target: str, timeout: float = 90.0) -> tuple[bool, list[str]]:
+def reset(cfg: Any, root: Path, target: str, timeout: float = 150.0) -> tuple[bool, list[str]]:
     """Reset one Chromium pod (or all) and wait for Ready + CDP reconnect."""
     valid_slots = [s["slot"] for s in cfg.slots]
     if target == "all":
         targets = valid_slots
     else:
         if not re.fullmatch(r"\d+", str(target)):
-            raise ValueError(f"invalid slot {target!r}; usage: ./bb fleet reset <0..{cfg.BOTS - 1}|all>")
+            raise ValueError(f"invalid slot {target!r}; usage: ./bin/bb.py fleet reset <0..{cfg.BOTS - 1}|all>")
         slot = int(target)
         if slot not in valid_slots:
-            raise ValueError(f"invalid slot {slot}; usage: ./bb fleet reset <0..{cfg.BOTS - 1}|all>")
+            raise ValueError(f"invalid slot {slot}; usage: ./bin/bb.py fleet reset <0..{cfg.BOTS - 1}|all>")
         targets = [slot]
     slot_map = {s["slot"]: s for s in cfg.slots}
     lines: list[str] = []
@@ -422,20 +439,24 @@ def reset(cfg: Any, root: Path, target: str, timeout: float = 90.0) -> tuple[boo
             overall = False
             continue
         deadline = t0 + timeout
-        remaining = max(1.0, deadline - time.monotonic())
-        wait_proc = subprocess.run(
-            [
-                "kubectl", "wait", "-n", cfg.QA_NAMESPACE,
-                "--for=condition=Ready", f"pod/{pod_name}",
-                f"--timeout={int(remaining)}s",
-            ],
-            capture_output=True, text=True, timeout=remaining + 15,
-        )
-        ready_elapsed = time.monotonic() - t0
-        if wait_proc.returncode != 0:
+        new_info: dict[str, Any] = {}
+        ready_elapsed = 0.0
+        while time.monotonic() < deadline:
+            candidate = _pod_status(cfg).get(pod_name, {})
+            uid = candidate.get("uid", "")
+            if (
+                candidate.get("phase") == "Running"
+                and candidate.get("ready")
+                and uid and uid != old_uid
+            ):
+                new_info = candidate
+                ready_elapsed = time.monotonic() - t0
+                break
+            time.sleep(1.0)
+        if not new_info:
             lines.append(
-                f"reset {pod_name}: FAIL not Ready within {timeout:.0f}s: "
-                f"{wait_proc.stderr.strip() or wait_proc.stdout.strip()}"
+                f"reset {pod_name}: FAIL not Ready within {timeout:.0f}s "
+                f"(pod missing or not replaced)"
             )
             overall = False
             continue
@@ -446,7 +467,6 @@ def reset(cfg: Any, root: Path, target: str, timeout: float = 90.0) -> tuple[boo
                 break
             time.sleep(0.5)
         cdp_elapsed = time.monotonic() - t0
-        new_info = _pod_status(cfg).get(pod_name, {})
         new_uid = new_info.get("uid", "")
         fresh = bool(new_uid) and new_uid != old_uid
         ok = cdp_ok and fresh and bool(new_info.get("ready"))
@@ -459,20 +479,13 @@ def reset(cfg: Any, root: Path, target: str, timeout: float = 90.0) -> tuple[boo
     return overall, lines
 
 
-def _git_worktrees(cfg: Any, root: Path) -> None:
-    pass
+def slots(cfg: Any, root: Path) -> list[str]:
+    """Generate per-slot OpenCode runtime dirs under .state/slots/qa-<i>.
 
-
-def worktrees(cfg: Any, root: Path) -> list[str]:
-    """Create/refresh .worktrees/qa-<i> with slot opencode.jsonc, AGENTS.md, .opencode."""
-    git_check = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-        capture_output=True, text=True,
-    )
-    if git_check.returncode != 0 or git_check.stdout.strip() != "true":
-        raise RuntimeError(
-            "worktrees require a git repository (run `git init` and commit first)"
-        )
+    These dirs hold only generated OpenCode config/agent/skill files. No repo
+    checkout or git worktree is created; browser profile/cache/downloads stay
+    in each Chromium pod's ephemeral /config volume.
+    """
     template_path = root / "agent" / "opencode.jsonc"
     if not template_path.exists():
         raise RuntimeError(f"missing template: {template_path}")
@@ -486,31 +499,23 @@ def worktrees(cfg: Any, root: Path) -> list[str]:
     opencode_src = root / "agent" / ".opencode"
     if not agents_md.exists() or not opencode_src.is_dir():
         raise RuntimeError("agent/AGENTS.md and agent/.opencode/ are required")
-    worktrees_root = root / ".worktrees"
-    worktrees_root.mkdir(parents=True, exist_ok=True)
     created: list[str] = []
     for s in cfg.slots:
-        wt = root / s["worktree"]
-        if not wt.exists():
-            add = subprocess.run(
-                ["git", "-C", str(root), "worktree", "add", "--detach", str(wt), "HEAD"],
-                capture_output=True, text=True,
-            )
-            if add.returncode != 0:
-                raise RuntimeError(f"git worktree add failed for {wt}: {add.stderr.strip()}")
-        elif not (wt / ".git").exists():
-            raise RuntimeError(f"{wt} exists but is not a git worktree")
+        slot_dir = root / s["slot_dir"]
+        slot_dir.mkdir(parents=True, exist_ok=True)
         rendered = template.replace(
             DEFAULT_TEMPLATE_CDP, f"http://127.0.0.1:{s['cdp_port']}"
         ).replace(
             DEFAULT_TEMPLATE_LLM, f"http://127.0.0.1:{cfg.NODE_PORT}/v1"
         )
-        (wt / "opencode.jsonc").write_text(rendered, encoding="utf-8")
-        shutil.copy2(agents_md, wt / "AGENTS.md")
-        shutil.copytree(opencode_src, wt / ".opencode", dirs_exist_ok=True)
-        created.append(str(wt))
+        (slot_dir / "opencode.jsonc").write_text(rendered, encoding="utf-8")
+        shutil.copy2(agents_md, slot_dir / "AGENTS.md")
+        if (slot_dir / ".opencode").exists():
+            shutil.rmtree(slot_dir / ".opencode")
+        shutil.copytree(opencode_src, slot_dir / ".opencode")
+        created.append(str(slot_dir))
         print(
-            f"{s['worktree']}: cdp=http://127.0.0.1:{s['cdp_port']} "
+            f"slot {s['slot']}: dir={s['slot_dir']} cdp=http://127.0.0.1:{s['cdp_port']} "
             f"llm=http://127.0.0.1:{cfg.NODE_PORT}/v1"
         )
     return created

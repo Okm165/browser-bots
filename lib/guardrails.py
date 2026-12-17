@@ -1,10 +1,9 @@
-"""Single source of truth for llama-server arguments and tunable guardrails.
+"""Single source of truth for llama-server arguments and runtime guardrails.
 
 ``build_args(cfg)`` produces the canonical ordered argument list from the
 derived configuration. ``validate_args(args, cfg)`` parses an arbitrary list
-and returns human-readable problems; an empty list means the args are exactly
-the pinned deployment contract (with only the four grid tunables allowed to
-vary inside their grids).
+and returns human-readable problems; an empty list means the args exactly match
+the pinned deployment contract derived from config.
 """
 
 from __future__ import annotations
@@ -12,17 +11,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-TUNABLE_GRID: dict[str, tuple[int, ...]] = {
-    "THREADS": (8, 12, 16),
-    "THREADS_HTTP": (4, 8),
-    "CACHE_RAM_MB": (2048, 4096, 8192),
-    "REASONING_BUDGET": (4096, 8192),
-}
-
-MIN_IMPROVEMENT_PCT = 3.0
-PREFIX_REUSE_MAX_RATIO = 0.85
-CACHE_RAM_PERF_FLOOR = 0.98
-BEHAVIOR_MIN_LATENCY_PCT = 5.0
 MAX_POD_MEMORY_GIB = 60.0
 MIN_VMLCK_KB = 20_000_000
 
@@ -64,6 +52,10 @@ PINNED_VALUE_FLAGS: tuple[str, ...] = (
     "--min-p",
     "--presence-penalty",
     "--repeat-penalty",
+    "--cache-ram",
+    "--threads",
+    "--threads-http",
+    "--reasoning-budget",
 )
 
 PRESENCE_FLAGS: tuple[str, ...] = (
@@ -73,13 +65,6 @@ PRESENCE_FLAGS: tuple[str, ...] = (
     "--metrics",
     "--slots",
 )
-
-TUNABLE_FLAGS: dict[str, str] = {
-    "--threads": "THREADS",
-    "--threads-http": "THREADS_HTTP",
-    "--cache-ram": "CACHE_RAM_MB",
-    "--reasoning-budget": "REASONING_BUDGET",
-}
 
 FORBIDDEN_FLAGS: tuple[str, ...] = (
     "--spec-type",
@@ -114,7 +99,7 @@ def build_args(cfg: Any) -> list[str]:
         "-ngl", "99",
         "--n-cpu-moe", "0",
         "-ot", "per_layer_token_embd=CPU",
-        "--load-mode", "dio",
+        "--load-mode", "mmap+mlock",
         "--lazy-mode", "mlock",
         "-fa", "on",
         "-ctk", "q8_0",
@@ -160,7 +145,7 @@ def expected_values(cfg: Any) -> dict[str, str]:
         "-ngl": "99",
         "--n-cpu-moe": "0",
         "-ot": "per_layer_token_embd=CPU",
-        "--load-mode": "dio",
+        "--load-mode": "mmap+mlock",
         "--lazy-mode": "mlock",
         "-fa": "on",
         "-ctk": "q8_0",
@@ -179,6 +164,10 @@ def expected_values(cfg: Any) -> dict[str, str]:
         "--min-p": "0.01",
         "--presence-penalty": "0.5",
         "--repeat-penalty": "1.0",
+        "--cache-ram": str(cfg.CACHE_RAM_MB),
+        "--threads": str(cfg.THREADS),
+        "--threads-http": str(cfg.THREADS_HTTP),
+        "--reasoning-budget": str(cfg.REASONING_BUDGET),
     }
 
 
@@ -224,7 +213,7 @@ def validate_args(args: list[str], cfg: Any) -> list[str]:
         if token in parsed:
             duplicates.add(token)
             # Skip its value if any, so parsing stays aligned.
-            if token in TUNABLE_FLAGS or token in PINNED_VALUE_FLAGS:
+            if token in PINNED_VALUE_FLAGS:
                 if i + 1 < len(args) and not _is_flag(args[i + 1]):
                     i += 2
                     continue
@@ -238,7 +227,7 @@ def validate_args(args: list[str], cfg: Any) -> list[str]:
             parsed[token] = None
             i += 1
             continue
-        if token in PINNED_VALUE_FLAGS or token in TUNABLE_FLAGS:
+        if token in PINNED_VALUE_FLAGS:
             if i + 1 >= len(args) or _is_flag(args[i + 1]):
                 problems.append(f"{token} is missing its value")
                 i += 1
@@ -282,18 +271,6 @@ def validate_args(args: list[str], cfg: Any) -> list[str]:
         if flag not in parsed:
             problems.append(f"missing required flag: {flag}")
 
-    for flag, key in TUNABLE_FLAGS.items():
-        if flag not in parsed:
-            problems.append(f"missing required flag: {flag}")
-            continue
-        raw = parsed[flag]
-        try:
-            val = int(raw if raw is not None else "", 10)
-        except ValueError:
-            problems.append(f"{flag} must be an integer, got {raw!r}")
-            continue
-        if val not in TUNABLE_GRID[key]:
-            problems.append(f"{flag}={val} not in allowed grid {TUNABLE_GRID[key]}")
 
     # Explicit derived consistency checks (clearer diagnostics than value diffs).
     if "--device" in parsed and parsed["--device"] is not None:

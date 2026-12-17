@@ -22,7 +22,9 @@ read-only, report that limitation instead of improvising.
 
 # Procedure
 
-1. Confirm the target page URL and title on the existing browser.
+1. Confirm the live target page URL and title on the existing browser first;
+   `chrome-devtools_*` tools are direct tools (not in the Code Mode search
+   catalog) and the browser may already be on the page from the primary agent.
 2. Capture the requested evidence while following the brief's scenario:
    - performance trace and Core Web Vitals (LCP, CLS, INP),
    - long tasks / main-thread blocking,

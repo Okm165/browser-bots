@@ -1,5 +1,5 @@
 // OpenCode V2 project template for slot 0 (CDP 9220, local LLM NodePort 30080).
-// `./bb worktrees` copies this file into .worktrees/qa-<slot>/opencode.jsonc,
+// `./bin/bb.py slots` renders this file into .state/slots/qa-<slot>/opencode.jsonc,
 // substituting the loopback CDP and LLM ports for that slot.
 // Skills are auto-discovered from .opencode/skills/<id>/SKILL.md; no skills array.
 {
@@ -44,11 +44,14 @@
         "command": [
           "npx",
           "-y",
-          "@playwright/mcp@latest",
+          "@playwright/mcp@0.0.87",
           "--cdp-endpoint",
           "http://127.0.0.1:9220",
           "--caps",
-          "vision,testing,network,devtools"
+          "vision,pdf,devtools",
+          "--ignore-https-errors",
+          "--grant-permissions",
+          "clipboard-read,clipboard-write,geolocation,notifications"
         ]
       },
       "chrome-devtools": {
@@ -57,7 +60,7 @@
         "command": [
           "npx",
           "-y",
-          "chrome-devtools-mcp@latest",
+          "chrome-devtools-mcp@1.16.0",
           "--browserUrl",
           "http://127.0.0.1:9220",
           "--no-usage-statistics"
