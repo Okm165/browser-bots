@@ -93,6 +93,7 @@ def _llm_deployment(cfg: Any) -> dict[str, Any]:
                                 {"name": "dshm", "mountPath": "/dev/shm"},
                             ],
                         }
+
                     ],
                     "volumes": [
                         {
@@ -345,6 +346,37 @@ exec env -i HOME=/config LANG=C.UTF-8 TMPDIR=/config/tmp DISPLAY=:0 WAYLAND_DISP
                                     "readOnly": True,
                                 },
                             ],
+                        },
+                        {
+                            "name": "qa-sidecar",
+                            "image": "python:3.12-alpine",
+                            "imagePullPolicy": "IfNotPresent",
+                            "command": ["python3", "/qa/qa_sidecar.py"],
+                            "env": [
+                                {"name": "QA_EVIDENCE", "value": "/config/evidence"},
+                                {"name": "QA_PORT", "value": "9400"},
+                            ],
+                            "ports": [
+                                {"name": "qa-mcp", "containerPort": 9400, "protocol": "TCP"}
+                            ],
+                            "securityContext": {
+                                "allowPrivilegeEscalation": False,
+                                "capabilities": {"drop": ["ALL"]},
+                            },
+                            "resources": {
+                                "requests": {"cpu": "30m", "memory": "48Mi"},
+                                "limits": {"cpu": "300m", "memory": "192Mi"},
+                            },
+                            "readinessProbe": {
+                                "httpGet": {"path": "/health", "port": 9400},
+                                "initialDelaySeconds": 3,
+                                "periodSeconds": 10,
+                                "timeoutSeconds": 2,
+                            },
+                            "volumeMounts": [
+                                {"name": "profile-ephemeral", "mountPath": "/config"},
+                                {"name": "qa-sidecar-src", "mountPath": "/qa", "readOnly": True},
+                            ],
                         }
                     ],
                     "volumes": [
@@ -374,10 +406,31 @@ exec env -i HOME=/config LANG=C.UTF-8 TMPDIR=/config/tmp DISPLAY=:0 WAYLAND_DISP
                             "name": "managed-policies",
                             "configMap": {"name": "chromium-managed-policies"},
                         },
+                        {
+                            "name": "qa-sidecar-src",
+                            "configMap": {"name": "qa-sidecar"},
+                        },
                     ],
                 },
             },
         },
+    }
+
+
+def _qa_sidecar_configmap(cfg: Any) -> dict[str, Any]:
+    """Pod-side qa tools (files/http/sleep/mirror) served over MCP-over-HTTP."""
+    from pathlib import Path as _P
+
+    src = (_P(__file__).with_name("qa_sidecar.py")).read_text(encoding="utf-8")
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "qa-sidecar",
+            "namespace": cfg.QA_NAMESPACE,
+            "labels": {"app": "qa-chromium"},
+        },
+        "data": {"qa_sidecar.py": src},
     }
 
 
@@ -478,6 +531,7 @@ def build(cfg: Any) -> list[dict[str, Any]]:
         _llm_deployment(cfg),
         _llm_service(cfg),
         _policies_configmap(cfg),
+        _qa_sidecar_configmap(cfg),
         _chromium_headless_service(cfg),
         _chromium_statefulset(cfg),
         _network_policy(cfg),

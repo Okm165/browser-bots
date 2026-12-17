@@ -1,79 +1,66 @@
 ---
-name: Web3 Wallet MV3 Playbook
-description: Use when a Web3 dApp flow involves connecting a wallet, SIWE sign-in, switching networks, token approvals, or signing/confirming transactions in MetaMask, Rabby, or Phantom on the assigned Chromium slot.
+name: web3-wallet-mv3
+description: Wallet popup and signing flows for injected MV3 wallets (MetaMask, Rabby, Phantom, or any EVM wallet extension) - connect, SIWE sign-in, network switch, token approval, and transaction signing/confirmation. Use when a flow touches a wallet popup, chain switch, or signature on this Chromium slot.
 ---
 
-# MV3 Web3 Wallet Playbook
+# Facts first
+- Applies to MetaMask, Rabby, Phantom and other injected MV3 wallet extensions. If a wallet ships a CLI helper, that helper is for the operator only.
 
-Load this skill before touching any wallet connect / SIWE / approval / signing
-flow. The slot Chromium runs unpacked, version-pinned MV3 extensions from
-`/extensions/<wallet>` with deterministic `chrome-extension://<id>/` origins.
+- Extension IDs are in the generated Capabilities block when present; a wallet
+  that is missing there is not installed. Never guess an ID from the store.
+- You cannot run shell. Instructions written as `./bin/bb.py ...` are for the
+  operator (operator only): ask via HUMAN_TAKEOVER_REQUIRED instead of running them.
 
-## 1. Discover wallet popups
+# Popup mechanics
+- Popups appear as new targets (`chrome-extension://<id>/notification.html` or
+  `popup.html`). List targets with `playwright_browser_tabs` (action list);
+  never click the browser toolbar.
+- After clicking Confirm/Sign the popup usually closes itself. Never await on
+  it after the click: re-focus the dApp tab and verify the outcome via the app
+  or its API. A closed popup is success, not failure.
+- If the popup shows a password field mid-flow the wallet re-locked: unlock,
+  let it reload, re-snapshot, verify the queue, then confirm.
 
-- Start from the live tab list (`playwright_browser_tabs` with `action: "list"`);
-  a wallet notification/approval tab may already be open from the dApp or a
-  previous step before you click anything.
-- Never click the Chromium toolbar puzzle/pin icon.
-- After clicking "Connect Wallet" / "Sign" in the dApp, list tabs with
-  `playwright_browser_tabs` (action `list`) and switch to the new target whose
-  URL starts with `chrome-extension://<id>/notification.html` or `popup.html`.
-- If no popup target appears, re-snapshot the dApp for an in-page wallet modal
-  or approval step; wait briefly once, then check tabs again.
+# Signatures you cannot decode
+Some wallets render custom EIP-712 payloads as raw JSON ("Unknown Signature
+Type"). Refuse Ethereum mainnet (chainId 1) and any unknown chain; verify in the
+raw view: domain chainId (must be a testnet), verifyingContract, verifyingContract matches the dApp's executor, primaryType and the
+human-meaningful fields (spender, amount, deadline). Quote them in evidence.
 
-## 2. Direct extension pages
+# Before every approval
+Origin matches the dApp; chainId is the expected testnet; spender/recipient
+matches; amount and decimals are right; gas is plausible. For Permit2-style
+approvals check the witness fields, not just the headline amount.
 
-- To unlock or inspect the wallet directly, open a tab to
-  `chrome-extension://<id>/home.html` (or `/popup.html` for simple approvals).
-- Extension IDs are deterministic from the pinned manifest `key`; run
-  `./bin/bb.py extensions verify` from the repo root or read the lock file to obtain
-  the expected ID. Never guess an ID from the store.
-- Unlock with the disposable testnet password from the golden profile only.
-  Never print passwords, seed phrases, or private keys.
-
-## 3. Network and chain verification
-
-- Before approving, read the wallet's network indicator and verify the chain:
-  - EVM: `chainId` must be a local Anvil/Hardhat/Surfpool chain or the
-    designated public testnet. Reject Ethereum Mainnet (`chainId` 1) and any
-    unknown chain immediately.
-  - Phantom / multi-chain: check whether the popup shows an EVM request
-    (`0x...`, gas in ETH) or a Solana request (lamports, program
-    instructions). Cross-check the expected chain and amount before signing.
-- For a chain mismatch, switch networks inside the wallet UI (or the dApp's
-  network prompt) and re-verify; do not approve on the wrong network.
-
-## 4. Approval checklist (before every Confirm)
-
-1. Origin/domain shown in the popup matches the dApp under test.
-2. Network/chainId matches the expected testnet or local chain.
-3. Spender / recipient address matches the expected contract or account.
-4. Amount, decimals, and token symbol are correct (watch for garbled token
-   decimals in the dApp display vs wallet display).
-5. Gas/fee is plausible and the transaction is testnet-only.
-
-## 5. MetaMask re-lock recovery
-
-MetaMask v13+ can re-lock itself inside `notification.html` mid-flow. If the
-snapshot shows a password field instead of the approval, unlock with the
-disposable password, wait for the popup to reload, re-snapshot, and verify the
-pending confirmation queue before clicking Confirm.
-
-## 6. Failure handling
-
+# Failure table
 | Symptom | Action |
 |---|---|
-| Popup did not appear | `playwright_browser_tabs` list, wait once, re-snapshot dApp modal |
-| Confirm button disabled | Snapshot popup for unmet requirement (network, fee, password) |
-| Chain mismatch | Switch network in wallet or dApp prompt, re-verify chainId |
-| Wrong EVM vs Solana payload | Stop; report payload mismatch; do not sign |
-| Mainnet network shown | Refuse; switch to testnet or escalate to operator |
-| CAPTCHA / hardware prompt / broken OAuth | Emit `HUMAN_TAKEOVER_REQUIRED` and stop |
-| Wallet state corrupted after a failed flow | Run `./bin/bb.py fleet reset <slot>` from the repo root |
+| Popup did not appear | tabs list, wait once, check for in-page modal |
+| Confirm disabled | snapshot: network, fee, or password unmet |
+| Chain mismatch | switch inside wallet or dApp prompt, re-verify |
+| High-risk warning on a testnet | read it, verify fields, proceed only for the intended action, note it as UX |
+| Wallet state corrupted | operator resets the pod (`./bin/bb.py fleet reset <slot>`, operator only); provisioning is re-seeded from the golden profile |
+| CAPTCHA / hardware prompt / broken OAuth | HUMAN_TAKEOVER_REQUIRED and stop |
 
-## 7. Post-test hygiene
+# Hygiene
+Record wallet facts as text (origin, chain, spender, amount, tx hash). Never
+print passwords, seed phrases, or private keys.
 
-- Summarize wallet observations as text (origin, chain, spender, amount, tx
-  hash/status) and discard stale screenshots.
-- For a clean slate between test cases, reset the slot pod from the repo root
-  with `./bin/bb.py fleet reset <slot>` (never hand-edit extension IndexedDB state).
+# Example evidence line
+`origin=app.example.test chainId=31337 verifyingContract=0x… amount=100.000000 USDC
+spender=0x… deadline=… primaryType=Mandate -> signed, tx 0x… status 0x1`
+
+# Recommended stack (when advising or debugging a dApp's wallet integration)
+- Frontend wallet layer: wagmi v2 + viem (EIP-1193 transport, `eth_chainId`,
+  typed-data signing) with a connector kit such as RainbowKit, ConnectKit, or
+  Reown AppKit (WalletConnect v2 for mobile wallets).
+- Browser wallets to test: Rabby and MetaMask (MV3 extensions, deterministic
+  `chrome-extension://<id>/` from the manifest key; Rabby adds chain-add/switch
+  prompts and safer simulation views - verify what the popup actually shows).
+- Signatures: EIP-712 (`eth_signTypedData_v4`), Permit2
+  `PermitWitnessTransferFrom` at `0x000000000022D473030F116dDEE9F6B43aC78BA3`.
+- Local chains for QA: Anvil (Foundry) or Hardhat node; add the chain to the
+  wallet and never point QA at mainnet.
+- Automation: Playwright MCP on the slot Chromium (extension popups are separate
+  targets); contract reads/writes during checks via `qa.http_fetch` or the app's
+  own API where available.

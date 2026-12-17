@@ -677,7 +677,8 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         assert "medium" not in caps["reasoning"]["effort"]
         assert model["limit"] == {"context": 131072, "output": 32768}
         servers = doc["mcp"]["servers"]
-        assert set(servers) == {"playwright", "chrome-devtools"}
+        assert set(servers) == {"playwright", "chrome-devtools", "qa"}
+        assert servers["qa"] == {"type": "remote", "url": "http://127.0.0.1:9400/mcp"}
         pw = servers["playwright"]
         assert pw["type"] == "local" and pw["codemode"] is False
         cmd = pw["command"]
@@ -787,7 +788,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
                 assert set(rule) == {"action", "resource", "effect"}, f"bad rule {rule}"
                 assert rule["effect"] in allowed_perms, f"bad effect {rule}"
         assert pfm["mode"] == "primary" and pfm["model"] == "local-rocm/qwen4-35b-a3b#low"
-        assert pfm["steps"] == 50
+        assert pfm["steps"] == 200
         assert sfm["mode"] == "subagent" and sfm["model"] == "local-rocm/qwen4-35b-a3b#low"
         assert sfm["steps"] == 25
 
@@ -811,9 +812,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         allow_idx = has(sper, "chrome-devtools_*", "allow")
         assert allow_idx > has(sper, "playwright_*", "deny")
         has(sper, "read", "allow", "*")
-        for phrase in ("web3-wallet-mv3", "perf-debugger", "HUMAN_TAKEOVER_REQUIRED",
-                       "## Verdict", "## Reproduction Steps", "## Evidence"):
-            assert phrase in pbody, f"primary body missing {phrase!r}"
+        assert "HUMAN_TAKEOVER_REQUIRED" in pbody, "primary body missing takeover protocol"
         for phrase in ("## Metrics", "## Findings", "## Root Cause", "## Recommendations"):
             assert phrase in sbody, f"subagent body missing {phrase!r}"
         return "both agent files have valid V2 frontmatter, ordered permissions and structured bodies"

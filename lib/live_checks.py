@@ -1525,7 +1525,7 @@ def suite_opencode(r: LiveRunner) -> None:
                     key = (rule.get("action"), rule.get("resource"))
                     eff_map.setdefault(key, []).append(rule.get("effect"))
                 if aid == "web3-visual-qa":
-                    if agent.get("mode") != "primary" or agent.get("steps") != 50:
+                    if agent.get("mode") != "primary" or agent.get("steps") != 200:
                         problems3.append(f"qa-{slot_idx}/{aid}: mode/steps mismatch")
                     for action in ("edit", "shell", "chrome-devtools_*"):
                         if "deny" not in eff_map.get((action, "*"), []):

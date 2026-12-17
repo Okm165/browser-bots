@@ -47,6 +47,10 @@
           "@playwright/mcp@0.0.87",
           "--cdp-endpoint",
           "http://127.0.0.1:9220",
+          "--timeout-action",
+          "5000",
+          "--timeout-navigation",
+          "20000",
           "--caps",
           "vision,pdf,devtools",
           "--ignore-https-errors",
@@ -65,6 +69,10 @@
           "http://127.0.0.1:9220",
           "--no-usage-statistics"
         ]
+      },
+      "qa": {
+        "type": "remote",
+        "url": "http://127.0.0.1:9400/mcp"
       }
     }
   }

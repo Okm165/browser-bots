@@ -24,6 +24,7 @@ from typing import Any
 
 SLOT_POD_PORT_CDP = 9222
 SLOT_POD_PORT_GUI = 3001
+SLOT_POD_PORT_QA = 9400
 DEFAULT_TEMPLATE_CDP = "http://127.0.0.1:9220"
 DEFAULT_TEMPLATE_LLM = "http://127.0.0.1:30080/v1"
 
@@ -137,6 +138,20 @@ def _is_our_supervisor(pid: int, root: Path, slot: int) -> bool:
     )
 
 
+def _find_supervisor_pids(root: Path, slots: list[int]) -> list[int]:
+    """Find any live fleet supervisors for this repo, even without pid files."""
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        if any(_is_our_supervisor(pid, root, slot) for slot in slots):
+            found.append(pid)
+    return found
+
+
 def _decode_kubectl_port_forward_pids(cfg: Any, slots: list[int]) -> list[int]:
     """Find orphan kubectl port-forward processes for our slot pods."""
     pods = {f"pod/chromium-{i}" for i in slots}
@@ -210,6 +225,7 @@ def supervise_slot(cfg: Any, slot: int) -> int:
         f"pod/{info['pod']}",
         f"{info['cdp_port']}:{SLOT_POD_PORT_CDP}",
         f"{info['gui_port']}:{SLOT_POD_PORT_GUI}",
+        f"{SLOT_POD_PORT_QA + slot}:{SLOT_POD_PORT_QA}",
     ]
     stop = {"flag": False}
 
@@ -321,8 +337,16 @@ def down(cfg: Any, root: Path) -> int:
                 _terminate_process_group(pid)
                 stopped.append(slot)
             pf.unlink(missing_ok=True)
-    # Clean up any orphan kubectl port-forward processes for our slot pods.
+    # Clean up any orphan supervisors (e.g. pid files lost by `just clean`)
+    # and their kubectl port-forward children, then any stray forwards.
     all_slots = [s["slot"] for s in cfg.slots]
+    for _ in range(3):
+        strays = _find_supervisor_pids(root, all_slots)
+        if not strays:
+            break
+        for pid in strays:
+            _terminate_process_group(pid)
+        time.sleep(0.3)
     for _ in range(3):
         orphans = _decode_kubectl_port_forward_pids(cfg, all_slots)
         if not orphans:
@@ -507,6 +531,8 @@ def slots(cfg: Any, root: Path) -> list[str]:
             DEFAULT_TEMPLATE_CDP, f"http://127.0.0.1:{s['cdp_port']}"
         ).replace(
             DEFAULT_TEMPLATE_LLM, f"http://127.0.0.1:{cfg.NODE_PORT}/v1"
+        ).replace(
+            "http://127.0.0.1:9400", f"http://127.0.0.1:{9400 + s['slot']}"
         )
         (slot_dir / "opencode.jsonc").write_text(rendered, encoding="utf-8")
         shutil.copy2(agents_md, slot_dir / "AGENTS.md")

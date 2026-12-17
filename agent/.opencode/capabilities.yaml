@@ -1,0 +1,10 @@
+steps: 200
+warn_at: 0.8
+model: {provider: local-rocm, id: qwen4-35b-a3b, variant: low}
+timeouts: {action_ms: 5000, navigation_ms: 20000}
+allowed_tools: ["playwright_*", skill, "perf-debugger", "qa.*"]
+denied_tools: [edit, shell, "chrome-devtools_*"]
+outcome_contract: >
+  A finishable run states: what was asked, what was found (with artifacts),
+  what was not reached and why, and where every artifact lives.
+cli_operator_only: [init-host, config, preflight, render, deploy, up, delete, status, models, extensions, fleet, slots, test]

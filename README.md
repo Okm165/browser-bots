@@ -1,10 +1,13 @@
-# Browser Bots — Live Visual Frontend & Web3 QA Harness
+# Browser Bots — Live Browser QA Harness
 
 Minimal single-node Kubernetes harness for live browser QA: **one** llama.cpp
 server (Qwen4-35B-A3B vision, all GPUs, 4 slots x 128K), **four** isolated
 Chromium + Selkies GUI pods, and **one generated OpenCode V2 project per slot**.
-Browser data stays inside the pods; host slot dirs hold only generated OpenCode
-config, agents and skills (no git worktrees). `bin/bb.py` is the CLI entrypoint.
+It is task-agnostic — visual QA, multi-step exploration, performance triage,
+regression recording, and long-horizon missions — with optional Web3 wallet and
+dApp coverage. Browser data stays inside the pods; host slot dirs hold only
+generated OpenCode config, agents and skills (no git worktrees). `bin/bb.py` is
+the CLI entrypoint.
 
 ## Requirements
 
@@ -13,7 +16,7 @@ config, agents and skills (no git worktrees). `bin/bb.py` is the CLI entrypoint.
 - AMD GPUs exposed as `amd.com/gpu` (4 default), ~24 GiB VRAM per GPU.
 - Python 3.10+ with PyYAML (`python3 -m pip install -r requirements.txt`),
   `kubectl`, `hf` (or `huggingface-cli`), Node 22+ with `npx`, and OpenCode V2
-  (verified v2.4.1) on `PATH`.
+  (verified v2.4.1) on `PATH`; `just` is optional for the shortcut recipes.
 - ~62 GB disk for the default `UD-Q8_K_XL` model plus `mmproj-BF16.gguf`.
 
 ## Quickstart
@@ -28,7 +31,19 @@ It auto-detects host values (`config/host.env`) if missing, verifies/downloads
 the quant + vision projector (~62 GB, skipped when complete), runs preflight,
 deploys and waits for rollouts, brings up the CDP/GUI fleet, generates
 `.state/slots/qa-0..3`, and prints the live desktop URLs + OpenCode command.
-Later starts/repairs are just `./bin/bb.py up` (idempotent).
+Later starts/repairs are just `./bin/bb.py up` (idempotent). The `justfile` wraps
+the common flows (`just --list` shows all recipes):
+
+- `just setup` — from-scratch setup: deps, host config, deploy, fleet, slots, tests
+- `just build` / `just test` — regenerate slots + lint + render / static tests
+- `just roll` — clean, rebuild, deploy, recreate all pods, verify health
+- `just clean` — remove `.state`, `.render`, and Python caches
+
+Selective service control: `just llm up|down|restart|status` (free the GPUs with
+`just llm-down`), `just browsers up|down|restart|status` (Chromium pods + fleet),
+`just fleet up|down|status`, and `just stack up|down|status` for both together.
+Shorthands: `llm-up`, `llm-down`, `browsers-up`, `browsers-down`, `fleet-up`,
+`fleet-down`, `stack-up`, `stack-down`.
 
 Individual commands remain available when needed: `./bin/bb.py init-host`,
 `./bin/bb.py models download`, `./bin/bb.py config` (effective config +
@@ -49,6 +64,19 @@ Open a live desktop in your browser (HTTPS, self-signed cert — accept warning)
 All slots use the local LLM at `http://127.0.0.1:30080/v1` (alias
 `qwen4-35b-a3b`). `./bin/bb.py fleet status` should report `4/4 slots healthy`.
 
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `bin/bb.py` | CLI entrypoint (config, render, deploy, fleet, slots, tests) |
+| `agent/` | OpenCode templates: agents, skills, capabilities, `AGENTS.md`, `opencode.jsonc` |
+| `lib/` | Config, manifests, fleet supervisors, `qa_sidecar.py` MCP server, checks |
+| `tools/` | `mission.py` long-horizon supervisor, `check_capabilities.py` prompt linter |
+| `config/` | `defaults.env`, `host.env.example`, configuration guide |
+| `justfile` | Shortcut recipes for clean/build/setup/test/roll and selective services |
+| `.state/slots/qa-<slot>/` | Generated runtime OpenCode projects (gitignored) |
+| `.render/` | Rendered Kubernetes manifests (gitignored) |
+
 ## Use with OpenCode
 
 Configuration is project-local in `.state/slots/qa-<slot>`; a fresh OpenCode
@@ -61,7 +89,9 @@ opencode --standalone
 ```
 
 - Default primary agent: `web3-visual-qa`; subagent: read-only `perf-debugger`;
-  skill: auto-discovered `web3-wallet-mv3`.
+  skills auto-discovered under `agent/.opencode/skills/` (browser QA, regression
+  recording, wallet, dApp QA, performance triage, long-horizon missions).
+- Long-running missions and harness helpers live in `tools/` (mission supervisor, capability linter).
 - `--standalone` uses a private server and avoids stale shared service state.
   First run fetches pinned MCP packages via `npx` (`@playwright/mcp@0.0.87`,
   `chrome-devtools-mcp@1.16.0`), so Node/npx and host network are required.
