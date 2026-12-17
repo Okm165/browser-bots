@@ -1,5 +1,7 @@
 # Browser Bots — Live Browser QA Harness
 
+[![CI](https://github.com/Okm165/browser-bots/actions/workflows/ci.yml/badge.svg)](https://github.com/Okm165/browser-bots/actions/workflows/ci.yml)
+
 Minimal single-node Kubernetes harness for live browser QA: **one** llama.cpp
 server (Qwen4-35B-A3B vision, all GPUs, 4 slots x 128K), **four** isolated
 Chromium + Selkies GUI pods, and **one generated OpenCode V2 project per slot**.
