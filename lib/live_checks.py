@@ -1306,7 +1306,7 @@ def suite_fleet(r: LiveRunner) -> None:
             wt = r.root / s["slot_dir"]
             required = [
                 "opencode.jsonc", "AGENTS.md",
-                ".opencode/agents/web3-visual-qa.md",
+                ".opencode/agents/browser-qa.md",
                 ".opencode/agents/perf-debugger.md",
                 ".opencode/skills/web3-wallet-mv3/SKILL.md",
             ]
@@ -1410,7 +1410,7 @@ def _validate_slot_config(r: LiveRunner, slot: dict[str, Any]) -> list[str]:
         if f"127.0.0.1:{cfg.CDP_PORT_BASE}\"" in cfg_path.read_text(encoding="utf-8"):
             problems.append("slot-0 CDP port leaked")
     for rel in (
-        "AGENTS.md", ".opencode/agents/web3-visual-qa.md",
+        "AGENTS.md", ".opencode/agents/browser-qa.md",
         ".opencode/agents/perf-debugger.md",
         ".opencode/skills/web3-wallet-mv3/SKILL.md",
     ):
@@ -1510,7 +1510,7 @@ def suite_opencode(r: LiveRunner) -> None:
                 )
                 continue
             by_id = {a.get("id"): a for a in agents if isinstance(a, dict)}
-            for aid in ("web3-visual-qa", "perf-debugger"):
+            for aid in ("browser-qa", "perf-debugger"):
                 if aid not in by_id:
                     problems3.append(f"qa-{slot_idx}: missing agent {aid}")
                     continue
@@ -1524,7 +1524,7 @@ def suite_opencode(r: LiveRunner) -> None:
                 for rule in perms:
                     key = (rule.get("action"), rule.get("resource"))
                     eff_map.setdefault(key, []).append(rule.get("effect"))
-                if aid == "web3-visual-qa":
+                if aid == "browser-qa":
                     if agent.get("mode") != "primary" or agent.get("steps") != 200:
                         problems3.append(f"qa-{slot_idx}/{aid}: mode/steps mismatch")
                     for action in ("edit", "shell", "chrome-devtools_*"):
@@ -1584,7 +1584,7 @@ def suite_opencode(r: LiveRunner) -> None:
         )
         try:
             proc_oc = subprocess.run(
-                [opencode_bin, "--standalone", "run", "--agent", "web3-visual-qa",
+                [opencode_bin, "--standalone", "run", "--agent", "browser-qa",
                  "--auto", "--format", "json", prompt],
                 cwd=str(wt), env={**os.environ, "PWD": str(wt.resolve())},
                 capture_output=True, text=True, timeout=180,
@@ -1771,7 +1771,7 @@ def suite_deep(r: LiveRunner) -> None:
         env = {**os.environ, "PWD": str(wt0.resolve())}
         cmd = [
             opencode_bin, "--standalone", "run", "--format", "json",
-            "--agent", "web3-visual-qa", "--auto",
+            "--agent", "browser-qa", "--auto",
             "Open data:text/html,<title>oc-ok</title> in the browser and reply with the page title only.",
         ]
         try:

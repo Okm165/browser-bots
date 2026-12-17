@@ -104,7 +104,7 @@ cd .state/slots/qa-0
 opencode --standalone
 ```
 
-- Default primary agent: `web3-visual-qa`; subagent: read-only `perf-debugger`;
+- Default primary agent: `browser-qa`; subagent: read-only `perf-debugger`;
   skills auto-discovered under `agent/.opencode/skills/` (browser QA, regression
   recording, wallet, dApp QA, performance triage, long-horizon missions).
 - Long-running missions and harness helpers live in `tools/` (mission supervisor, capability linter).
@@ -124,7 +124,7 @@ opencode --standalone debug agents
 
 ```bash
 cd .state/slots/qa-0
-opencode --standalone run --agent web3-visual-qa --auto --format json \
+opencode --standalone run --agent browser-qa --auto --format json \
   'Orient on the live browser first. Open https://example.com, verify title/H1, check console and network errors, take one screenshot, and report Verdict and Evidence. Call playwright_browser_* tools directly.' \
   | tee /tmp/qa-run.jsonl
 ```

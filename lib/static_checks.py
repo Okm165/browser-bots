@@ -663,7 +663,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
         doc = load_template()
         assert doc.get("$schema") == "https://opencode.ai/config.json"
         assert doc.get("model") == "local-rocm/qwen4-35b-a3b"
-        assert doc.get("default_agent") == "web3-visual-qa"
+        assert doc.get("default_agent") == "browser-qa"
         provider = doc["providers"]["local-rocm"]
         assert provider["package"] == "@opencode/ai/providers/openai-compatible"
         assert provider["settings"]["baseURL"] == "http://127.0.0.1:30080/v1"
@@ -772,7 +772,7 @@ def run_static_checks(root: Path) -> tuple[int, int]:
     def h07() -> str:
         deprecated = {"temperature", "top_p", "prompt", "permission", "tools", "disable", "maxSteps"}
         allowed_perms = {"allow", "deny"}
-        primary_path = root / "agent" / ".opencode" / "agents" / "web3-visual-qa.md"
+        primary_path = root / "agent" / ".opencode" / "agents" / "browser-qa.md"
         sub_path = root / "agent" / ".opencode" / "agents" / "perf-debugger.md"
         pfm, pbody = _parse_frontmatter(primary_path)
         sfm, sbody = _parse_frontmatter(sub_path)

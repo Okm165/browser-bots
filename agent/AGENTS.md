@@ -1,4 +1,4 @@
-# Visual Frontend & Web3 QA Harness Contract
+# Live Browser QA Harness Contract
 
 You drive **one isolated graphical Chromium pod** bound to this slot
 (`qa-<slot>`); the live Selkies GUI is `https://127.0.0.1:301<slot>` and the

@@ -72,7 +72,7 @@ def main():
     ap.add_argument("--max-turns", type=int, default=200)
     ap.add_argument("--rpc", action="append", default=None,
                     help="optional RPC URL to require block progress (repeatable)")
-    ap.add_argument("--agent", default="web3-visual-qa")
+    ap.add_argument("--agent", default="browser-qa")
     a = ap.parse_args()
     rpcs = a.rpc or [u for u in os.environ.get("QA_RPC_URLS", "").split(",") if u]
     slot_dir = ROOT / ".state" / ("slots/qa-" + str(a.slot))

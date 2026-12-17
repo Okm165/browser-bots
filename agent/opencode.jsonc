@@ -5,10 +5,10 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "local-rocm/qwen4-35b-a3b",
-  "default_agent": "web3-visual-qa",
+  "default_agent": "browser-qa",
   "providers": {
     "local-rocm": {
-      "name": "Local 4x7900XTX ROCm llama.cpp",
+      "name": "Local ROCm llama.cpp",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:30080/v1"
