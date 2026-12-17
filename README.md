@@ -11,6 +11,20 @@ dApp coverage. Browser data stays inside the pods; host slot dirs hold only
 generated OpenCode config, agents and skills (no git worktrees). `bin/bb.py` is
 the CLI entrypoint.
 
+## Contents
+
+- [Requirements](#requirements)
+- [Quickstart](#quickstart)
+- [Repository layout](#repository-layout)
+- [Use with OpenCode](#use-with-opencode)
+- [Live workflow](#live-workflow)
+- [Example prompts](#example-prompts)
+- [Configuration and scope](#configuration-and-scope)
+- [Operations](#operations)
+- [Tests](#tests)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+
 ## Requirements
 
 - Single-node k8s/k3s with NetworkPolicy enforcement (k3s kube-router, Calico,
@@ -252,3 +266,7 @@ into FAIL.
 | HTTP 400 from chat | never use `reasoning_effort: medium`; use `low`/`high`/`xhigh`/`off` |
 | Isolation test fails | CNI must enforce NetworkPolicy; fix before QA |
 | MCP packages missing on fresh machine | ensure Node/npx and host network; packages fetch pinned on first run |
+
+## License
+
+[MIT](LICENSE) © 2026 Bartosz Nowak
