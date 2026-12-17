@@ -5,7 +5,6 @@ description: Wallet popup and signing flows for injected MV3 wallets (MetaMask, 
 
 # Facts first
 - Applies to MetaMask, Rabby, Phantom and other injected MV3 wallet extensions. If a wallet ships a CLI helper, that helper is for the operator only.
-
 - Extension IDs are in the generated Capabilities block when present; a wallet
   that is missing there is not installed. Never guess an ID from the store.
 - You cannot run shell. Instructions written as `./bin/bb.py ...` are for the
@@ -24,8 +23,9 @@ description: Wallet popup and signing flows for injected MV3 wallets (MetaMask, 
 # Signatures you cannot decode
 Some wallets render custom EIP-712 payloads as raw JSON ("Unknown Signature
 Type"). Refuse Ethereum mainnet (chainId 1) and any unknown chain; verify in the
-raw view: domain chainId (must be a testnet), verifyingContract, verifyingContract matches the dApp's executor, primaryType and the
-human-meaningful fields (spender, amount, deadline). Quote them in evidence.
+raw view: domain chainId (must be a testnet), verifyingContract (must match the
+dApp's executor), primaryType and the human-meaningful fields (spender, amount,
+deadline). Quote them in evidence.
 
 # Before every approval
 Origin matches the dApp; chainId is the expected testnet; spender/recipient
